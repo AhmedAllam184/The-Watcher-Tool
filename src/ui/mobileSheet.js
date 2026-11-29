@@ -20,6 +20,7 @@ export function createMobileSheet({
     </div>
     <div id="mobile-chip-slot" aria-label="Quick layers"></div>
     <nav class="mobile-map-actions" aria-label="Map controls">
+      <button id="mobile-briefing" type="button" aria-label="Latest that matters briefing" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h13a1 1 0 0 1 1 1v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5Zm14 3h2v10a2 2 0 0 1-2 2M8 9h6M8 13h6M8 17h4"/></svg></button>
       <button id="mobile-layers" type="button" aria-label="Open layers" aria-controls="mobile-sheet"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/></svg></button>
       <button id="mobile-north" type="button" aria-label="Reset map to north up"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 7 17-7-4-7 4 7-17Z"/></svg></button>
       <button id="mobile-home" type="button" aria-label="Return to start view"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-6 5-6 13 0 18 6-5 6-13 0-18Z"/></svg></button>

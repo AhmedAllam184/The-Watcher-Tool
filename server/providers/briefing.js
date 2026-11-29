@@ -1,6 +1,7 @@
 import * as satellite from 'satellite.js';
 import { WATCHER_USER_AGENT } from './common/userAgent.js';
-import { SKY_MARGIN_DEG, inCountry } from './briefingBorders.js';
+import { SKY_MARGIN_DEG, inCountry, regionOf } from './briefingBorders.js';
+import { matchNearbyPlant } from './briefingPlants.js';
 
 /**
  * "Latest that matters" startup briefing for Egypt and Saudi Arabia, served at
@@ -158,12 +159,21 @@ export function itemsFromGdeltDoc(json) {
       .trim();
     if (!time || !title) continue;
     const url = /^https?:\/\//i.test(a.url ?? '') ? a.url : undefined;
+    const domain = String(a.domain || 'GDELT').slice(0, 60);
     items.push({
       category: categorize(title),
       title: title.slice(0, 200),
       time,
-      source: String(a.domain || 'GDELT').slice(0, 60),
-      ...(url ? { url } : {}),
+      source: domain,
+      ...(url
+        ? {
+            url,
+            urlLabel:
+              domain && domain !== 'GDELT'
+                ? `Read on ${domain}`
+                : 'Read article',
+          }
+        : {}),
     });
   }
   return items;
@@ -174,6 +184,23 @@ export function inBox(lat, lon, [west, south, east, north]) {
 }
 
 const always = () => true;
+const googleNewsSearchUrl = (query) =>
+  `https://news.google.com/search?q=${encodeURIComponent(query)}`;
+const firmsMapUrl = (lat, lon) =>
+  `https://firms.modaps.eosdis.nasa.gov/map/#d:24hrs;@${lon.toFixed(3)},${lat.toFixed(3)},10z`;
+const adsbExchangeUrl = ({ hex, lat, lon }) => {
+  const cleanHex = String(hex ?? '')
+    .trim()
+    .replace(/[^0-9a-f]/gi, '');
+  if (cleanHex) return `https://globe.adsbexchange.com/?icao=${cleanHex}`;
+  return `https://globe.adsbexchange.com/?lat=${lat.toFixed(3)}&lon=${lon.toFixed(3)}&zoom=6`;
+};
+const gpsJamUrl = (lat, lon) =>
+  `https://gpsjam.org/?lat=${lat.toFixed(2)}&lon=${lon.toFixed(2)}&z=6`;
+const noradFromTle = (line1) => {
+  const m = /^1\s+(\d{1,6})/.exec(String(line1 ?? ''));
+  return m ? m[1] : null;
+};
 
 export function itemsFromUsgs(json, bbox, within = always) {
   const features = Array.isArray(json?.features) ? json.features : [];
@@ -183,21 +210,33 @@ export function itemsFromUsgs(json, bbox, within = always) {
     const p = f?.properties ?? {};
     if (!Number.isFinite(lat) || !Number.isFinite(lon) || !p.time) continue;
     if (!inBox(lat, lon, bbox) || !(p.mag >= 3) || !within(lat, lon)) continue;
+    const url = /^https?:\/\//i.test(p.url ?? '')
+      ? p.url
+      : googleNewsSearchUrl(`earthquake ${p.place || ''}`.trim());
     items.push({
       category: 'quake',
       title: `M${Number(p.mag).toFixed(1)} earthquake${p.place ? ` - ${p.place}` : ''}`,
       time: new Date(p.time).toISOString(),
       source: 'USGS',
-      ...(/^https?:\/\//i.test(p.url ?? '') ? { url: p.url } : {}),
+      url,
+      urlLabel: /^https?:\/\/earthquake\.usgs\.gov/i.test(url)
+        ? 'USGS report'
+        : 'Search news',
       lat,
       lon,
+      layer: 'earthquakes',
+      flyHeight: 120_000,
       weight: (Number(p.mag) - 3) * 8,
     });
   }
   return items;
 }
 
-export function itemsFromConflicts(json, within = always) {
+export function itemsFromConflicts(
+  json,
+  within = always,
+  { country = '', regionLookup = null } = {},
+) {
   const events = Array.isArray(json?.events) ? json.events : [];
   const items = [];
   for (const e of events) {
@@ -207,13 +246,22 @@ export function itemsFromConflicts(json, within = always) {
     if (!ms) continue;
     const fat = Number(e.fatalities) || 0;
     const base = String(e.title || e.type || 'Conflict event').slice(0, 160);
+    const region = regionLookup ? regionLookup(e.lat, e.lon) : null;
+    const directUrl = /^https?:\/\//i.test(e.url ?? '') ? e.url : null;
+    const searchQuery = [base, region, country].filter(Boolean).join(' ');
+    const url = directUrl || googleNewsSearchUrl(searchQuery);
     items.push({
       category: 'conflict',
       title: fat > 0 ? `${base} (${fat} reported killed)` : base,
+      ...(region ? { summary: `Area: ${region}` } : {}),
       time: new Date(ms).toISOString(),
       source: json.verified ? 'ACLED' : 'GDELT events (unverified)',
+      url,
+      urlLabel: directUrl ? 'Read report' : 'Search news',
       lat: e.lat,
       lon: e.lon,
+      layer: 'conflict-events',
+      flyHeight: 80_000,
       weight: fat + (Number(e.articles) || 0) / 2,
     });
   }
@@ -232,7 +280,14 @@ const EMERGENCY_SQUAWK = Object.freeze({
  * box. Unusual: emergency squawk, no callsign, or an oddly low/high altitude.
  * Plain military traffic is summarised in one item plus up to two samples.
  */
-export function itemsFromAircraft(json, bbox, country, nowMs, within = always) {
+export function itemsFromAircraft(
+  json,
+  bbox,
+  country,
+  nowMs,
+  within = always,
+  { regionLookup = null } = {},
+) {
   const ac = Array.isArray(json?.ac) ? json.ac : [];
   const time = new Date(nowMs).toISOString();
   const inside = ac.filter(
@@ -260,35 +315,53 @@ export function itemsFromAircraft(json, bbox, country, nowMs, within = always) {
     else if (Number.isFinite(alt) && alt > 50000)
       reason = `Very high altitude (${Math.round(alt)} ft)`;
     if (reason) {
+      const region = regionLookup ? regionLookup(a.lat, a.lon) : null;
       items.push({
         category: 'unusual',
-        title: `${label(a)} over ${country}`,
-        summary: reason,
+        title: `${label(a)} over ${region || country}`,
+        summary: region ? `${reason} · Near ${region}` : reason,
         time,
         source: 'ADS-B (adsb.lol / adsb.fi)',
+        url: adsbExchangeUrl({ hex: a.hex, lat: a.lat, lon: a.lon }),
+        urlLabel: 'Live radar (ADS-B)',
         lat: a.lat,
         lon: a.lon,
+        layer: 'military',
+        flyHeight: 150_000,
         weight: EMERGENCY_SQUAWK[squawk] ? 30 : 5,
       });
     } else plain.push(a);
   }
   if (plain.length) {
     const lead = plain[0];
+    const region = regionLookup ? regionLookup(lead.lat, lead.lon) : null;
+    const names = plain.slice(0, 3).map(label).join(', ');
     items.push({
       category: 'military',
       title: `${plain.length} military aircraft airborne over ${country}`,
-      summary: plain.slice(0, 3).map(label).join(', '),
+      summary: region ? `${names} · Near ${region}` : names,
       time,
       source: 'ADS-B (adsb.lol / adsb.fi)',
+      url: adsbExchangeUrl({ lat: lead.lat, lon: lead.lon }),
+      urlLabel: 'Live radar (ADS-B)',
       lat: lead.lat,
       lon: lead.lon,
+      layer: 'military',
+      flyHeight: 220_000,
     });
   }
   return items;
 }
 
 /** Medium or high GPS-interference cells inside the box, worst first. */
-export function itemsFromGpsJam(json, bbox, country, nowMs, within = always) {
+export function itemsFromGpsJam(
+  json,
+  bbox,
+  country,
+  nowMs,
+  within = always,
+  { regionLookup = null } = {},
+) {
   const cells = Array.isArray(json?.cells) ? json.cells : [];
   return cells
     .filter(
@@ -301,21 +374,30 @@ export function itemsFromGpsJam(json, bbox, country, nowMs, within = always) {
     )
     .sort((a, b) => b.ratio - a.ratio)
     .slice(0, 2)
-    .map((c) => ({
-      category: 'alert',
-      title: `Possible GPS interference over ${country}`,
-      summary: `${Math.round(c.ratio * 100)}% of ${c.aircraft} aircraft report degraded GPS in one 1-degree cell`,
-      time: new Date(nowMs).toISOString(),
-      source: 'GPS-quality inference',
-      lat: c.lat + 0.5,
-      lon: c.lon + 0.5,
-      weight: c.level === 'high' ? 15 : 5,
-    }));
+    .map((c) => {
+      const lat = c.lat + 0.5;
+      const lon = c.lon + 0.5;
+      const region = regionLookup ? regionLookup(lat, lon) : null;
+      return {
+        category: 'alert',
+        title: `Possible GPS interference over ${region || country}`,
+        summary: `${Math.round(c.ratio * 100)}% of ${c.aircraft} aircraft report degraded GPS in this area`,
+        time: new Date(nowMs).toISOString(),
+        source: 'GPS-quality inference',
+        url: gpsJamUrl(lat, lon),
+        urlLabel: 'Open GPSJAM map',
+        lat,
+        lon,
+        layer: 'gps-interference',
+        flyHeight: 250_000,
+        weight: c.level === 'high' ? 15 : 5,
+      };
+    });
 }
 
 /**
  * Satellites from a TLE text group whose sub-satellite point is inside the
- * box right now. One summary item (count, up to 3 names).
+ * box right now. One summary item (count, up to 3 names, informative links).
  */
 export function itemsFromSatellites(
   tleText,
@@ -325,6 +407,7 @@ export function itemsFromSatellites(
   label,
   within = always,
   maxSats = 800,
+  { regionLookup = null } = {},
 ) {
   const lines = String(tleText ?? '')
     .split(/\r?\n/)
@@ -342,24 +425,61 @@ export function itemsFromSatellites(
       const lat = satellite.degreesLat(geo.latitude);
       const lon = satellite.degreesLong(geo.longitude);
       if (inBox(lat, lon, bbox) && within(lat, lon))
-        over.push({ name: lines[i].trim(), lat, lon });
+        over.push({
+          name: lines[i].trim(),
+          norad: noradFromTle(lines[i + 1]),
+          lat,
+          lon,
+        });
     } catch {
       /* one bad element set is skipped */
     }
   }
   if (!over.length) return [];
+  const lead = over[0];
+  const region = regionLookup ? regionLookup(lead.lat, lead.lon) : null;
+  const isStarlink = String(label).toLowerCase() === 'starlink';
+  const links = [];
+  if (isStarlink) {
+    links.push({
+      label: 'Starlink live map',
+      url: 'https://satellitemap.space/',
+    });
+  }
+  if (lead.norad) {
+    links.push({
+      label: `Track ${lead.name} on N2YO`,
+      url: `https://www.n2yo.com/satellite/?s=${lead.norad}`,
+    });
+    if (!isStarlink) {
+      links.push({
+        label: 'Orbit info (Heavens-Above)',
+        url: `https://www.heavens-above.com/satinfo.aspx?satid=${lead.norad}`,
+      });
+    }
+  }
+  const primary = links[0] ?? {
+    label: 'CelesTrak live',
+    url: 'https://celestrak.org/cesium/orbit-viz.php',
+  };
+  const names = over
+    .slice(0, 3)
+    .map((s) => s.name)
+    .join(', ');
   return [
     {
       category: 'space',
       title: `${over.length} ${label} satellite${over.length === 1 ? '' : 's'} over ${country} right now`,
-      summary: over
-        .slice(0, 3)
-        .map((s) => s.name)
-        .join(', '),
+      summary: region ? `${names} · Passing over ${region}` : names,
       time: date.toISOString(),
       source: 'CelesTrak orbital data',
-      lat: over[0].lat,
-      lon: over[0].lon,
+      url: primary.url,
+      urlLabel: primary.label,
+      ...(links.length > 1 ? { links } : {}),
+      lat: lead.lat,
+      lon: lead.lon,
+      layer: label === 'military' ? 'military-satellites' : 'satellites',
+      flyHeight: 1_800_000,
     },
   ];
 }
@@ -374,8 +494,25 @@ async function getJson(fetchImpl, url, init = {}) {
   return JSON.parse(await res.text());
 }
 
-/** One summary item for active fires (FIRMS) inside a country, or none. */
-export function itemsFromFires(json, bbox, country, nowMs, within = always) {
+const topCounts = (counts, limit = 4) =>
+  [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit);
+
+const strongestFire = (list) =>
+  list.reduce((a, f) => ((f.frp ?? 0) > (a.frp ?? 0) ? f : a));
+
+/**
+ * Active fires (NASA FIRMS) inside a country, split into detections near known
+ * industrial/energy plants and other hotspots, with governorate/province names
+ * and direct NASA FIRMS map + news search links.
+ */
+export function itemsFromFires(
+  json,
+  bbox,
+  country,
+  nowMs,
+  within = always,
+  { regionLookup = null, plantLookup = null } = {},
+) {
   const fires = (Array.isArray(json?.fires) ? json.fires : []).filter(
     (f) =>
       Number.isFinite(f?.lat) &&
@@ -384,18 +521,101 @@ export function itemsFromFires(json, bbox, country, nowMs, within = always) {
       within(f.lat, f.lon),
   );
   if (!fires.length) return [];
-  const lead = fires.reduce((a, f) => ((f.frp ?? 0) > (a.frp ?? 0) ? f : a));
-  return [
-    {
+
+  const time = new Date(nowMs).toISOString();
+  const plantFires = [];
+  const otherFires = [];
+  const plantCounts = new Map();
+  const otherRegions = new Map();
+  const allRegions = new Map();
+
+  for (const f of fires) {
+    const region = regionLookup ? regionLookup(f.lat, f.lon) : null;
+    if (region) allRegions.set(region, (allRegions.get(region) ?? 0) + 1);
+    const plant = plantLookup ? plantLookup(f.lat, f.lon) : null;
+    if (plant) {
+      plantFires.push({ ...f, plant: plant.name, region });
+      plantCounts.set(plant.name, (plantCounts.get(plant.name) ?? 0) + 1);
+    } else {
+      otherFires.push({ ...f, region });
+      if (region) otherRegions.set(region, (otherRegions.get(region) ?? 0) + 1);
+    }
+  }
+
+  const out = [];
+
+  if (plantFires.length) {
+    const lead = strongestFire(plantFires);
+    const topPlants = topCounts(plantCounts, 3);
+    const areaList = topPlants.map(([name, n]) => `${name} (${n})`).join(', ');
+    const frpNote =
+      Number.isFinite(lead.frp) && lead.frp > 0
+        ? ` · Strongest: ${lead.frp.toFixed(1)} MW`
+        : '';
+    const mapUrl = firmsMapUrl(lead.lat, lead.lon);
+    const newsUrl = googleNewsSearchUrl(
+      `${country} (fire OR explosion) (plant OR refinery OR factory OR industrial)`,
+    );
+    out.push({
       category: 'fire',
-      title: `${fires.length} active fire${fires.length === 1 ? '' : 's'} detected in ${country}`,
-      summary: 'Satellite heat detections in the last 24 h (largest shown)',
-      time: new Date(nowMs).toISOString(),
+      title: `${plantFires.length} heat detection${plantFires.length === 1 ? '' : 's'} near plants in ${country}`,
+      summary: `Industrial / energy sites (may include routine gas flares): ${areaList}${frpNote}`,
+      time,
       source: 'NASA FIRMS',
+      url: mapUrl,
+      urlLabel: 'NASA FIRMS map',
+      links: [
+        { label: 'NASA FIRMS map', url: mapUrl },
+        { label: 'Search plant incident news', url: newsUrl },
+      ],
       lat: lead.lat,
       lon: lead.lon,
-    },
-  ];
+      layer: 'local-firms',
+      flyHeight: 35_000,
+      weight: 4,
+    });
+  }
+
+  if (otherFires.length) {
+    const lead = strongestFire(otherFires);
+    const regionMap = otherRegions.size ? otherRegions : allRegions;
+    const topAreas = topCounts(regionMap, 4);
+    const headlineAreas = topAreas
+      .slice(0, 2)
+      .map(([name]) => name)
+      .join(', ');
+    const areaBreakdown = topAreas.length
+      ? `Top areas: ${topAreas.map(([name, n]) => `${name} (${n})`).join(', ')}`
+      : 'Satellite heat detections in the last 24 h';
+    const leadWhere = lead.region
+      ? ` · Strongest: ${lead.region}${Number.isFinite(lead.frp) && lead.frp > 0 ? ` (${lead.frp.toFixed(1)} MW)` : ''}`
+      : '';
+    const mapUrl = firmsMapUrl(lead.lat, lead.lon);
+    const newsUrl = googleNewsSearchUrl(
+      [country, 'fire', topAreas[0]?.[0]].filter(Boolean).join(' '),
+    );
+    const countLabel = plantFires.length ? 'other active' : 'active';
+    out.push({
+      category: 'fire',
+      title: `${otherFires.length} ${countLabel} fire${otherFires.length === 1 ? '' : 's'} in ${country}${headlineAreas ? ` — ${headlineAreas}` : ''}`,
+      summary: `${areaBreakdown}${leadWhere}`,
+      time,
+      source: 'NASA FIRMS',
+      url: mapUrl,
+      urlLabel: 'NASA FIRMS map',
+      links: [
+        { label: 'NASA FIRMS map', url: mapUrl },
+        { label: 'Search fire news', url: newsUrl },
+      ],
+      lat: lead.lat,
+      lon: lead.lon,
+      layer: 'local-firms',
+      flyHeight: 35_000,
+      weight: 6,
+    });
+  }
+
+  return out;
 }
 
 export const newState = () => ({
@@ -422,6 +642,8 @@ function withDeadline(promise, ms, fallback) {
 const strictIn = (code) => (lat, lon) => inCountry(code, lat, lon);
 const skyIn = (code) => (lat, lon) =>
   inCountry(code, lat, lon, { margin: SKY_MARGIN_DEG });
+const regionIn = (code) => (lat, lon) => regionOf(code, lat, lon);
+const plantIn = (code) => (lat, lon) => matchNearbyPlant(code, lat, lon);
 
 /**
  * Build the briefing. `state` keeps last-good values between calls so a failed
@@ -500,6 +722,7 @@ export async function buildBriefing({
             itemsFromConflicts(
               await localGet(`/api/conflicts?days=1&bbox=${c.bbox.join(',')}`),
               strictIn(c.code),
+              { country: c.name, regionLookup: regionIn(c.code) },
             ),
           );
           return true;
@@ -548,13 +771,20 @@ export async function buildBriefing({
     ]);
     for (const c of COUNTRIES) {
       const within = skyIn(c.code);
+      const regionLookup = regionIn(c.code);
       const sats = (text, label, max) =>
         text
-          ? itemsFromSatellites(text, c.bbox, c.name, t0, label, within, max)
+          ? itemsFromSatellites(text, c.bbox, c.name, t0, label, within, max, {
+              regionLookup,
+            })
           : [];
       state.skyItems.set(c.code, [
-        ...(mil ? itemsFromAircraft(mil, c.bbox, c.name, t0, within) : []),
-        ...(gps ? itemsFromGpsJam(gps, c.bbox, c.name, t0, within) : []),
+        ...(mil
+          ? itemsFromAircraft(mil, c.bbox, c.name, t0, within, { regionLookup })
+          : []),
+        ...(gps
+          ? itemsFromGpsJam(gps, c.bbox, c.name, t0, within, { regionLookup })
+          : []),
         ...sats(tle, 'military'),
         ...sats(stations, 'space station'),
         ...sats(starlink, 'Starlink', 12_000),
@@ -571,7 +801,10 @@ export async function buildBriefing({
       for (const c of COUNTRIES)
         state.fires.set(
           c.code,
-          itemsFromFires(body, c.bbox, c.name, t0, strictIn(c.code)),
+          itemsFromFires(body, c.bbox, c.name, t0, strictIn(c.code), {
+            regionLookup: regionIn(c.code),
+            plantLookup: plantIn(c.code),
+          }),
         );
       return { name: 'nasa-firms', status: 'ok' };
     } catch {

@@ -1,7 +1,11 @@
 import { createStandaloneApplication } from './standalone/application.js';
 import { runtimeBrowserKeys } from './standalone/runtimeKeys.js';
 import { describeError } from './standalone/errors.js';
-import { scheduleStartupBriefing } from './ui/startupBriefing.js';
+import {
+  installBriefingTriggers,
+  openStartupBriefing,
+  scheduleStartupBriefing,
+} from './ui/startupBriefing.js';
 
 const application = createStandaloneApplication({
   googleApiKey:
@@ -14,7 +18,17 @@ const application = createStandaloneApplication({
 
 application
   .start()
-  .then(() => scheduleStartupBriefing())
+  .then((components) => {
+    const dataManager = components?.data?.dataManager;
+    const open = () =>
+      openStartupBriefing({
+        onEnableLayer: dataManager
+          ? (layerId) => dataManager.setEnabled(layerId, true)
+          : null,
+      });
+    installBriefingTriggers({ open });
+    scheduleStartupBriefing({ open });
+  })
   .catch((error) => {
     console.error('The Watcher initialization failed:', error);
     const loaderStatus = document.querySelector(

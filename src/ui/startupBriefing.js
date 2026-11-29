@@ -112,9 +112,23 @@ function renderItem(doc, item, now, onShowOnMap, id) {
     detail.append(el(doc, 'p', 'sb-summary', String(item.summary)));
   detail.append(el(doc, 'p', 'sb-detail-meta', stamp));
   const actions = el(doc, 'div', 'sb-actions');
-  const href = safeUrl(item.url);
-  if (href) {
-    const link = el(doc, 'a', 'sb-action', 'Open source');
+  const rawLinks =
+    Array.isArray(item.links) && item.links.length
+      ? item.links
+      : item.url
+        ? [{ label: item.urlLabel || 'Open source', url: item.url }]
+        : [];
+  const seenUrls = new Set();
+  for (const entry of rawLinks) {
+    const href = safeUrl(entry?.url);
+    if (!href || seenUrls.has(href)) continue;
+    seenUrls.add(href);
+    const link = el(
+      doc,
+      'a',
+      'sb-action',
+      String(entry?.label || 'Open source'),
+    );
     link.href = href;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
@@ -158,7 +172,17 @@ export function openStartupBriefing({
   doc = document,
   fetchImpl = fetch,
   now = () => Date.now(),
+  onEnableLayer = null,
 } = {}) {
+  const existing = doc.getElementById('startup-briefing');
+  if (existing) {
+    existing.querySelector('.sb-close')?.focus?.();
+    return {
+      close: () => existing.querySelector('.sb-close')?.click?.(),
+      element: existing,
+      loaded: Promise.resolve(),
+    };
+  }
   const previousFocus = doc.activeElement;
   const backdrop = el(doc, 'div', 'sb-backdrop');
   backdrop.id = 'startup-briefing';
@@ -233,9 +257,25 @@ export function openStartupBriefing({
   const timer = setTimeout(() => controller.abort(), BRIEFING_TIMEOUT_MS);
   const showOnMap = (item) => {
     close();
+    if (item.layer && typeof onEnableLayer === 'function') {
+      try {
+        Promise.resolve(onEnableLayer(item.layer)).catch(() => {});
+      } catch {
+        /* best-effort layer activation */
+      }
+    }
+    const height =
+      Number.isFinite(item.flyHeight) && item.flyHeight > 0
+        ? item.flyHeight
+        : FLY_TO_HEIGHT_M;
     (doc.defaultView ?? window).dispatchEvent(
       new CustomEvent(FLY_TO_EVENT, {
-        detail: { lat: item.lat, lon: item.lon, height: FLY_TO_HEIGHT_M },
+        detail: {
+          lat: item.lat,
+          lon: item.lon,
+          height,
+          ...(item.layer ? { layer: item.layer } : {}),
+        },
       }),
     );
   };
@@ -318,4 +358,21 @@ export function scheduleStartupBriefing({
     observer?.disconnect();
     clearTimeout(timer);
   };
+}
+
+/**
+ * Wire the desktop (#briefing-btn) and mobile (#mobile-briefing) toolbar
+ * buttons so the user can reopen "Latest that matters" at any time.
+ */
+export function installBriefingTriggers({
+  doc = document,
+  open = () => openStartupBriefing({ doc }),
+} = {}) {
+  const onClick = (event) => {
+    const target = event.target?.closest?.('#briefing-btn, #mobile-briefing');
+    if (!target) return;
+    open();
+  };
+  doc.addEventListener('click', onClick);
+  return () => doc.removeEventListener('click', onClick);
 }

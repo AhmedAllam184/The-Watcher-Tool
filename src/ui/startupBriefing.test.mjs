@@ -188,4 +188,38 @@ test('Sky & space still renders when there are no news items', () => {
 test('Show on map closes the popup and dispatches watcher:fly-to', () => {
   assert.match(source, /watcher:fly-to/);
   assert.match(source, /dispatchEvent/);
+  assert.match(source, /onEnableLayer/);
+  assert.match(source, /installBriefingTriggers/);
+});
+
+test('renderCountry renders multiple informative links and ignores unsafe URLs', () => {
+  const node = renderCountry(
+    doc,
+    {
+      code: 'EG',
+      name: 'Egypt',
+      items: [
+        {
+          category: 'fire',
+          title: '5 active fires in Egypt — Cairo',
+          time: '2026-11-29T11:00:00Z',
+          source: 'NASA FIRMS',
+          links: [
+            { label: 'NASA FIRMS map', url: 'https://firms.modaps.eosdis.nasa.gov/map/' },
+            { label: 'Search fire news', url: 'https://news.google.com/search?q=Egypt+fire' },
+            { label: 'Bad', url: 'javascript:alert(1)' },
+          ],
+          lat: 30.04,
+          lon: 31.24,
+        },
+      ],
+      sky: [],
+    },
+    Date.parse('2026-11-29T12:00:00Z'),
+  );
+  const links = flat(node).filter((n) => n.tag === 'a');
+  assert.deepEqual(
+    links.map((a) => a.textContent),
+    ['NASA FIRMS map', 'Search fire news'],
+  );
 });

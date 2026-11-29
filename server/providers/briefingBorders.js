@@ -13,11 +13,16 @@ const COUNTRIES_URL = new URL(
   '../../src/data/local_data/natural_earth/countries.json',
   import.meta.url,
 );
+const REGIONS_URL = new URL(
+  '../../src/data/local_data/natural_earth/states_provinces.json',
+  import.meta.url,
+);
 const WANTED = Object.freeze(['EG', 'SA']);
 /** Coast margin for aircraft and satellites: about 22 km. */
 export const SKY_MARGIN_DEG = 0.2;
 
 let borders = null;
+let regions = null;
 
 function polygonBox(polygons) {
   let west = Infinity;
@@ -99,4 +104,47 @@ export function inCountry(code, lat, lon, { margin = 0 } = {}) {
     return false;
   if (polygonsContain(entry.polygons, lat, lon)) return true;
   return margin > 0 && nearOutline(entry.polygons, lat, lon, margin);
+}
+
+/**
+ * Decode Natural Earth admin-1 governorates/provinces for Egypt and Saudi
+ * Arabia, once, on first use.
+ */
+export function loadRegions() {
+  if (regions) return regions;
+  const pack = JSON.parse(readFileSync(REGIONS_URL, 'utf8'));
+  const defaultDecimals = pack.meta?.decimals ?? 3;
+  const next = new Map(WANTED.map((code) => [code, []]));
+  for (const feature of pack.features ?? []) {
+    if (!WANTED.includes(feature.iso2)) continue;
+    const decimals = feature.d ?? defaultDecimals;
+    const polygons = feature.polygons.map((poly) =>
+      poly.map((ring) => decodeRing(ring, decimals)),
+    );
+    const rawName = String(feature.nameEn || feature.name || '').trim();
+    const name = rawName.replace(/^`+/, '');
+    if (!name) continue;
+    next.get(feature.iso2).push({
+      name,
+      polygons,
+      box: polygonBox(polygons),
+    });
+  }
+  regions = next;
+  return regions;
+}
+
+/**
+ * Return the governorate/province name containing (lat, lon) inside `code`,
+ * or null when outside all admin-1 polygons (e.g. offshore).
+ */
+export function regionOf(code, lat, lon) {
+  const list = loadRegions().get(code);
+  if (!list || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  for (const region of list) {
+    const [west, south, east, north] = region.box;
+    if (lat < south || lat > north || lon < west || lon > east) continue;
+    if (polygonsContain(region.polygons, lat, lon)) return region.name;
+  }
+  return null;
 }

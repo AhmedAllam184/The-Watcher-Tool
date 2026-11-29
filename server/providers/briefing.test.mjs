@@ -254,7 +254,8 @@ test('buildBriefing fills the sky group from local routes and degrades per route
   assert.equal(by['gps-jam'], 'failed');
 });
 
-import { inCountry } from './briefingBorders.js';
+import { inCountry, regionOf } from './briefingBorders.js';
+import { matchNearbyPlant } from './briefingPlants.js';
 import { itemsFromConflicts, itemsFromFires } from './briefing.js';
 
 test('inCountry uses real borders: Israel and Palestine are in neither', () => {
@@ -303,7 +304,104 @@ test('conflict and fire items are filtered by the country border', () => {
     (la, lo) => inCountry('EG', la, lo),
   );
   assert.equal(fires.length, 1);
-  assert.match(fires[0].title, /^1 active fire detected/);
+  assert.match(fires[0].title, /^1 active fire in Egypt/);
+  assert.equal(fires[0].layer, 'local-firms');
+  assert.match(fires[0].url, /firms\.modaps\.eosdis\.nasa\.gov\/map/);
+});
+
+test('regionOf and matchNearbyPlant locate fires and separate plant detections', () => {
+  assert.equal(regionOf('EG', 30.04, 31.24), 'Cairo');
+  assert.equal(regionOf('SA', 24.71, 46.68), 'Riyadh');
+  assert.match(
+    matchNearbyPlant('EG', 29.97, 32.55)?.name ?? '',
+    /Suez & Ain Sokhna/,
+  );
+  assert.match(
+    matchNearbyPlant('SA', 27.01, 49.62)?.name ?? '',
+    /Jubail/,
+  );
+  assert.equal(matchNearbyPlant('EG', 22.56, 31.04), null);
+
+  const items = itemsFromFires(
+    {
+      fires: [
+        { lat: 29.97, lon: 32.55, frp: 9.5 }, // Suez industrial/refinery
+        { lat: 22.56, lon: 31.04, frp: 7.2 }, // New Valley (Toshka)
+        { lat: 30.79, lon: 31.0, frp: 4.1 }, // Gharbia
+      ],
+    },
+    EG_BOX,
+    'Egypt',
+    NOW,
+    (la, lo) => inCountry('EG', la, lo),
+    {
+      regionLookup: (la, lo) => regionOf('EG', la, lo),
+      plantLookup: (la, lo) => matchNearbyPlant('EG', la, lo),
+    },
+  );
+  assert.equal(items.length, 2);
+  const plantItem = items.find((i) => /near plants/i.test(i.title));
+  const otherItem = items.find((i) => /other active fires/i.test(i.title));
+  assert.ok(plantItem);
+  assert.ok(otherItem);
+  assert.match(plantItem.summary, /Suez & Ain Sokhna/);
+  assert.equal(plantItem.layer, 'local-firms');
+  assert.equal(plantItem.links.length, 2);
+  assert.match(otherItem.summary, /New Valley/);
+  assert.match(otherItem.summary, /Gharbia/);
+  assert.match(otherItem.url, /firms\.modaps\.eosdis\.nasa\.gov\/map/);
+});
+
+test('every sky and conflict item includes an informative link and map layer', () => {
+  const ac = itemsFromAircraft(
+    {
+      ac: [
+        { hex: 'abc123', flight: 'RCH1', lat: 30.04, lon: 31.24, squawk: '7700' },
+        { hex: 'def456', flight: 'EGY2', lat: 30.04, lon: 31.24 },
+      ],
+    },
+    EG_BOX,
+    'Egypt',
+    NOW,
+    () => true,
+    { regionLookup: (la, lo) => regionOf('EG', la, lo) },
+  );
+  assert.match(ac[0].url, /globe\.adsbexchange\.com\/\?icao=abc123/);
+  assert.equal(ac[0].layer, 'military');
+  assert.match(ac[1].url, /globe\.adsbexchange\.com\/\?lat=/);
+  assert.equal(ac[1].layer, 'military');
+
+  const jam = itemsFromGpsJam(
+    { cells: [{ lat: 29.5, lon: 30.7, level: 'high', ratio: 0.5, aircraft: 10 }] },
+    EG_BOX,
+    'Egypt',
+    NOW,
+    () => true,
+    { regionLookup: (la, lo) => regionOf('EG', la, lo) },
+  );
+  assert.match(jam[0].url, /gpsjam\.org\/\?lat=/);
+  assert.equal(jam[0].layer, 'gps-interference');
+
+  const conflicts = itemsFromConflicts(
+    {
+      fetchedAt: new Date(NOW).toISOString(),
+      events: [
+        {
+          lat: 24.71,
+          lon: 46.68,
+          title: 'Border clash',
+          date: iso(1),
+          url: 'https://news.example/clash',
+        },
+        { lat: 24.71, lon: 46.68, title: 'Unnamed incident', date: iso(1) },
+      ],
+    },
+    () => true,
+    { country: 'Saudi Arabia', regionLookup: (la, lo) => regionOf('SA', la, lo) },
+  );
+  assert.equal(conflicts[0].url, 'https://news.example/clash');
+  assert.equal(conflicts[0].layer, 'conflict-events');
+  assert.match(conflicts[1].url, /news\.google\.com\/search/);
 });
 
 test('buildBriefing falls back to the weekly quake when the day is quiet', async () => {

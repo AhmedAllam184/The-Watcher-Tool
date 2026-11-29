@@ -420,6 +420,8 @@ test('GDELT false-positive filter drops US Senate noise geocoded to Alexandria, 
 
 test('itemsFromRss parses RSS items and normalizeHours clamps to 6, 24, 48', () => {
   assert.equal(normalizeHours(undefined), 24);
+  assert.equal(normalizeHours(null), 24);
+  assert.equal(normalizeHours(''), 24);
   assert.equal(normalizeHours('6'), 6);
   assert.equal(normalizeHours('48'), 48);
   assert.equal(normalizeHours('999'), 48);

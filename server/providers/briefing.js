@@ -55,8 +55,9 @@ const TERMS =
   '(accident OR crash OR attack OR explosion OR missile OR drone OR alert OR warning OR fire OR flood OR protest OR killed)';
 
 export function normalizeHours(raw) {
+  if (raw === null || raw === undefined || raw === '') return DEFAULT_HOURS;
   const n = Number(raw);
-  if (!Number.isFinite(n)) return DEFAULT_HOURS;
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_HOURS;
   if (n <= 6) return 6;
   if (n <= 24) return 24;
   return 48;

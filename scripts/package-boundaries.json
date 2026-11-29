@@ -1546,6 +1546,7 @@
       "src/app/layers/submarineCables.js",
       "src/app/layers/traffic.js",
       "src/app/operations.js",
+      "src/app/pickThroughPhotoreal.js",
       "src/app/scene.js",
       "src/sources/sourceSlot.js",
       "src/app/sources.js",

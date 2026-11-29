@@ -315,7 +315,10 @@ export function itemsFromConflicts(
       ? e.actors.map(titleCaseActor).filter(Boolean)
       : [];
     if (actors.length) details.push(`Involving: ${actors.join(', ')}.`);
-    const area = e.location || region;
+    const rawLocation =
+      e.location && !/\?/.test(e.location) ? e.location : null;
+    const area =
+      rawLocation || [region, country].filter(Boolean).join(', ') || null;
     if (area) details.push(`Location: ${area}.`);
     const articleCount = Number(e.articles) || 0;
     if (articleCount > 0)

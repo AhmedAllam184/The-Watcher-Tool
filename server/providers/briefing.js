@@ -24,6 +24,10 @@ export const SOURCE_TIMEOUT_MS = 6_000;
 export const MAX_ITEMS_PER_COUNTRY = 8;
 export const MAX_SKY_ITEMS = 6;
 export const GDELT_DEADLINE_MS = 8_000;
+/** The app's own routes (military, conflicts) can take ~10 s on a cold start. */
+export const LOCAL_TIMEOUT_MS = 20_000;
+/** A briefing with a failed source is rebuilt sooner. */
+export const PARTIAL_TTL_MS = 60_000;
 const WEEK_MS = 7 * 24 * 3_600_000;
 const WINDOW_MS = 24 * 3_600_000;
 const GDELT_GAP_MS = 5_300;
@@ -639,7 +643,7 @@ export function briefingProxy({ fetchImpl = fetch, now = Date.now } = {}) {
       try {
         if (req.method && req.method !== 'GET' && req.method !== 'HEAD')
           return send(405, { error: 'method not allowed' });
-        if (cached && now() - cached.at < BRIEFING_TTL_MS)
+        if (cached && now() - cached.at < cached.ttl)
           return send(200, cached.body);
         const port = req.socket?.localPort;
         const forward = {};
@@ -650,7 +654,7 @@ export function briefingProxy({ fetchImpl = fetch, now = Date.now } = {}) {
           ? async (path, { text } = {}) => {
               const r = await fetchImpl(`http://127.0.0.1:${port}${path}`, {
                 headers: forward,
-                signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS),
+                signal: AbortSignal.timeout(LOCAL_TIMEOUT_MS),
               });
               if (!r.ok) throw new Error(`HTTP ${r.status}`);
               const body = await r.text();
@@ -661,7 +665,9 @@ export function briefingProxy({ fetchImpl = fetch, now = Date.now } = {}) {
           .then((body) => {
             // Never replace a good briefing with an entirely failed one.
             const allFailed = body.sources.every((s) => s.status === 'failed');
-            if (!(allFailed && cached)) cached = { at: now(), body };
+            const anyFailed = body.sources.some((s) => s.status === 'failed');
+            const ttl = anyFailed ? PARTIAL_TTL_MS : BRIEFING_TTL_MS;
+            if (!(allFailed && cached)) cached = { at: now(), body, ttl };
             return cached.body;
           })
           .finally(() => {

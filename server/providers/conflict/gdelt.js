@@ -393,6 +393,7 @@ export function createGdeltStore({
             articles: 0,
             url: null,
             urlArticles: -1,
+            urlMap: new Map(),
             actors: new Map(),
           };
           groups.set(point.key, group);
@@ -402,9 +403,16 @@ export function createGdeltStore({
           group.t = point.t;
           group.location = point.location ?? group.location;
         }
-        if (point.url && point.urlArticles > group.urlArticles) {
-          group.url = point.url;
-          group.urlArticles = point.urlArticles;
+        if (point.url) {
+          const prev = group.urlMap.get(point.url) ?? 0;
+          group.urlMap.set(
+            point.url,
+            prev + (point.urlArticles || point.articles || 1),
+          );
+          if (point.urlArticles > group.urlArticles) {
+            group.url = point.url;
+            group.urlArticles = point.urlArticles;
+          }
         }
         for (const actor of point.actors)
           group.actors.set(
@@ -419,6 +427,10 @@ export function createGdeltStore({
           .map(([name]) => name);
         const place = placeName(group.location);
         const host = group.url ? hostOf(group.url) : null;
+        const urls = [...group.urlMap.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([href]) => ({ url: href, sourceName: hostOf(href) || 'news' }));
         return {
           id: `gdelt:${group.lat.toFixed(3)}:${group.lon.toFixed(3)}:${slug(group.type)}`,
           lat: group.lat,
@@ -431,6 +443,7 @@ export function createGdeltStore({
           location: group.location || place,
           title: `${group.type} · ${place}`.slice(0, 180),
           ...(group.url ? { url: group.url } : {}),
+          ...(urls.length ? { urls } : {}),
           ...(host ? { sourceName: host } : {}),
         };
       });

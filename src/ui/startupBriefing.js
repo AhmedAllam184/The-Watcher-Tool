@@ -135,7 +135,12 @@ function renderItem(doc, item, now, onShowOnMap, id) {
     actions.append(link);
   }
   if (hasPoint(item)) {
-    const show = el(doc, 'button', 'sb-action', 'Show on map');
+    const show = el(
+      doc,
+      'button',
+      'sb-action',
+      String(item.mapLabel || 'Show on map'),
+    );
     show.type = 'button';
     show.addEventListener('click', () => onShowOnMap(item));
     actions.append(show);

@@ -197,9 +197,25 @@ test('itemsFromAircraft flags emergency squawk and no-callsign, summarises milit
   const items = itemsFromAircraft(
     {
       ac: [
-        { hex: 'a1', flight: 'EGY123 ', t: 'C30J', lat: 30, lon: 31, squawk: '7700', alt_baro: 9000 },
+        {
+          hex: 'a1',
+          flight: 'EGY123 ',
+          t: 'C30J',
+          lat: 30,
+          lon: 31,
+          squawk: '7700',
+          alt_baro: 9000,
+        },
         { hex: 'a2', flight: '', lat: 29, lon: 30, alt_baro: 20000 },
-        { hex: 'a3', flight: 'RCH9', t: 'C17', lat: 28, lon: 32, squawk: '1200', alt_baro: 30000 },
+        {
+          hex: 'a3',
+          flight: 'RCH9',
+          t: 'C17',
+          lat: 28,
+          lon: 32,
+          squawk: '1200',
+          alt_baro: 30000,
+        },
         { hex: 'a4', flight: 'FAR', lat: 50, lon: 10 },
       ],
     },
@@ -232,19 +248,26 @@ test('itemsFromGpsJam keeps medium/high cells inside the box only', () => {
 });
 
 test('itemsFromSatellites tolerates bad TLE text', () => {
-  assert.deepEqual(itemsFromSatellites('garbage\nx\ny', EG_BOX, 'Egypt', NOW, 'military'), []);
+  assert.deepEqual(
+    itemsFromSatellites('garbage\nx\ny', EG_BOX, 'Egypt', NOW, 'military'),
+    [],
+  );
 });
 
 test('buildBriefing fills the sky group from local routes and degrades per route', async () => {
   const fetchImpl = async (url) =>
-    String(url).includes('gdeltproject') ? okJson(gdeltBody) : okJson({ features: [] });
+    String(url).includes('gdeltproject')
+      ? okJson(gdeltBody)
+      : okJson({ features: [] });
   const body = await buildBriefing({
     fetchImpl,
     now: () => NOW,
     sleep,
     localGet: async (path) => {
       if (path.startsWith('/api/military'))
-        return { ac: [{ hex: 'a1', flight: 'X1', lat: 30, lon: 31, squawk: '7600' }] };
+        return {
+          ac: [{ hex: 'a1', flight: 'X1', lat: 30, lon: 31, squawk: '7600' }],
+        };
       throw new Error('down');
     },
   });
@@ -293,11 +316,19 @@ test('conflict and fire items are filtered by the country border', () => {
     ],
   };
   const sa = itemsFromConflicts(events, (la, lo) => inCountry('SA', la, lo));
-  assert.deepEqual(sa.map((i) => i.title), ['Riyadh incident']);
+  assert.deepEqual(
+    sa.map((i) => i.title),
+    ['Riyadh incident'],
+  );
   const eg = itemsFromConflicts(events, (la, lo) => inCountry('EG', la, lo));
   assert.equal(eg.length, 0);
   const fires = itemsFromFires(
-    { fires: [{ lat: 31.5, lon: 34.47, frp: 9 }, { lat: 30.04, lon: 31.24, frp: 3 }] },
+    {
+      fires: [
+        { lat: 31.5, lon: 34.47, frp: 9 },
+        { lat: 30.04, lon: 31.24, frp: 3 },
+      ],
+    },
     [24.7, 22, 36.9, 31.7],
     'Egypt',
     NOW,
@@ -316,10 +347,7 @@ test('regionOf and matchNearbyPlant locate fires and separate plant detections',
     matchNearbyPlant('EG', 29.97, 32.55)?.name ?? '',
     /Suez & Ain Sokhna/,
   );
-  assert.match(
-    matchNearbyPlant('SA', 27.01, 49.62)?.name ?? '',
-    /Jubail/,
-  );
+  assert.match(matchNearbyPlant('SA', 27.01, 49.62)?.name ?? '', /Jubail/);
   assert.equal(matchNearbyPlant('EG', 22.56, 31.04), null);
 
   const items = itemsFromFires(
@@ -356,7 +384,13 @@ test('every sky and conflict item includes an informative link and map layer', (
   const ac = itemsFromAircraft(
     {
       ac: [
-        { hex: 'abc123', flight: 'RCH1', lat: 30.04, lon: 31.24, squawk: '7700' },
+        {
+          hex: 'abc123',
+          flight: 'RCH1',
+          lat: 30.04,
+          lon: 31.24,
+          squawk: '7700',
+        },
         { hex: 'def456', flight: 'EGY2', lat: 30.04, lon: 31.24 },
       ],
     },
@@ -372,7 +406,11 @@ test('every sky and conflict item includes an informative link and map layer', (
   assert.equal(ac[1].layer, 'military');
 
   const jam = itemsFromGpsJam(
-    { cells: [{ lat: 29.5, lon: 30.7, level: 'high', ratio: 0.5, aircraft: 10 }] },
+    {
+      cells: [
+        { lat: 29.5, lon: 30.7, level: 'high', ratio: 0.5, aircraft: 10 },
+      ],
+    },
     EG_BOX,
     'Egypt',
     NOW,
@@ -389,18 +427,45 @@ test('every sky and conflict item includes an informative link and map layer', (
         {
           lat: 24.71,
           lon: 46.68,
-          title: 'Border clash',
+          title: 'Armed clash · Alexandria, Egypt',
+          location: 'Alexandria, Egypt',
+          actors: ['EGYPTIAN', 'POLICE'],
+          articles: 4,
           date: iso(1),
-          url: 'https://news.example/clash',
+          url: 'https://www.africanews.com/2026/11/28/alexandria-security-forces-respond-to-armed-clash-near-port/',
+          urls: [
+            {
+              url: 'https://www.africanews.com/2026/11/28/alexandria-security-forces-respond-to-armed-clash-near-port/',
+              sourceName: 'africanews.com',
+            },
+            {
+              url: 'https://www.reuters.com/world/middle-east/egypt-alexandria-incident-update-2026-11-28/',
+              sourceName: 'reuters.com',
+            },
+          ],
         },
         { lat: 24.71, lon: 46.68, title: 'Unnamed incident', date: iso(1) },
       ],
     },
     () => true,
-    { country: 'Saudi Arabia', regionLookup: (la, lo) => regionOf('SA', la, lo) },
+    {
+      country: 'Saudi Arabia',
+      regionLookup: (la, lo) => regionOf('SA', la, lo),
+    },
   );
-  assert.equal(conflicts[0].url, 'https://news.example/clash');
-  assert.equal(conflicts[0].layer, 'conflict-events');
+  assert.equal(conflicts[0].lat, undefined);
+  assert.equal(conflicts[0].lon, undefined);
+  assert.equal(conflicts[0].layer, undefined);
+  assert.match(
+    conflicts[0].summary,
+    /What happened: Alexandria security forces respond to armed clash near port/i,
+  );
+  assert.match(conflicts[0].summary, /Involving: Egyptian, Police/);
+  assert.match(conflicts[0].summary, /Cited in 4 news articles/);
+  assert.equal(conflicts[0].links.length, 3);
+  assert.equal(conflicts[0].links[0].label, 'Read on africanews.com');
+  assert.equal(conflicts[0].links[1].label, 'Read on reuters.com');
+  assert.equal(conflicts[0].links[2].label, 'More news articles');
   assert.match(conflicts[1].url, /news\.google\.com\/search/);
 });
 
@@ -409,7 +474,11 @@ test('buildBriefing falls back to the weekly quake when the day is quiet', async
     features: [
       {
         geometry: { coordinates: [31.2, 27] },
-        properties: { mag: 3.6, place: 'near Asyut', time: NOW - 3 * 86_400_000 },
+        properties: {
+          mag: 3.6,
+          place: 'near Asyut',
+          time: NOW - 3 * 86_400_000,
+        },
       },
     ],
   };

@@ -44,12 +44,14 @@ export const COUNTRIES = Object.freeze([
     name: 'Egypt',
     query: `Egypt ${TERMS} sourcelang:english`,
     bbox: Object.freeze([24.7, 22, 36.9, 31.7]),
+    view: Object.freeze({ lat: 26.8, lon: 30.8, height: 1_700_000 }),
   }),
   Object.freeze({
     code: 'SA',
     name: 'Saudi Arabia',
     query: `("Saudi Arabia" OR Saudi) ${TERMS} sourcelang:english`,
     bbox: Object.freeze([34.5, 16.3, 55.7, 32.2]),
+    view: Object.freeze({ lat: 24.0, lon: 45.0, height: 2_300_000 }),
   }),
 ]);
 
@@ -202,6 +204,50 @@ const noradFromTle = (line1) => {
   return m ? m[1] : null;
 };
 
+const hostLabel = (href) => {
+  try {
+    return new URL(href).hostname.replace(/^www\./i, '');
+  } catch {
+    return 'news';
+  }
+};
+
+/**
+ * Extract a readable headline from a news article URL slug when the event feed
+ * only supplies a generic category + URL (e.g. GDELT Event Database).
+ */
+export function headlineFromUrl(href) {
+  try {
+    const parsed = new URL(String(href ?? ''));
+    const segments = parsed.pathname
+      .split('/')
+      .map((s) => decodeURIComponent(s).trim())
+      .filter(Boolean);
+    for (let i = segments.length - 1; i >= 0; i -= 1) {
+      let seg = segments[i]
+        .replace(/\.(html?|php|aspx?|jsp)$/i, '')
+        .replace(/^\d+[-_]+/, '')
+        .replace(/[-_]+\d+$/, '')
+        .replace(/[-_]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const words = seg.split(' ').filter((w) => /[a-zA-Z\p{L}]{2,}/u.test(w));
+      if (words.length >= 4 && seg.length >= 20 && seg.length <= 180) {
+        return seg.charAt(0).toUpperCase() + seg.slice(1);
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const titleCaseActor = (actor) =>
+  String(actor ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+
 export function itemsFromUsgs(json, bbox, within = always) {
   const features = Array.isArray(json?.features) ? json.features : [];
   const items = [];
@@ -225,7 +271,8 @@ export function itemsFromUsgs(json, bbox, within = always) {
       lat,
       lon,
       layer: 'earthquakes',
-      flyHeight: 120_000,
+      flyHeight: 400_000,
+      mapLabel: 'Show earthquakes on map',
       weight: (Number(p.mag) - 3) * 8,
     });
   }
@@ -247,22 +294,61 @@ export function itemsFromConflicts(
     const fat = Number(e.fatalities) || 0;
     const base = String(e.title || e.type || 'Conflict event').slice(0, 160);
     const region = regionLookup ? regionLookup(e.lat, e.lon) : null;
-    const directUrl = /^https?:\/\//i.test(e.url ?? '') ? e.url : null;
-    const searchQuery = [base, region, country].filter(Boolean).join(' ');
-    const url = directUrl || googleNewsSearchUrl(searchQuery);
+
+    const rawUrls = [];
+    if (Array.isArray(e.urls)) {
+      for (const entry of e.urls) {
+        const href = typeof entry === 'string' ? entry : entry?.url;
+        if (/^https?:\/\//i.test(href ?? '')) rawUrls.push(href);
+      }
+    }
+    if (/^https?:\/\//i.test(e.url ?? '') && !rawUrls.includes(e.url))
+      rawUrls.unshift(e.url);
+
+    const headline =
+      rawUrls.map(headlineFromUrl).find(Boolean) ||
+      (e.notes ? String(e.notes).trim().slice(0, 220) : null);
+
+    const details = [];
+    if (headline) details.push(`What happened: ${headline}.`);
+    const actors = Array.isArray(e.actors)
+      ? e.actors.map(titleCaseActor).filter(Boolean)
+      : [];
+    if (actors.length) details.push(`Involving: ${actors.join(', ')}.`);
+    const area = e.location || region;
+    if (area) details.push(`Location: ${area}.`);
+    const articleCount = Number(e.articles) || 0;
+    if (articleCount > 0)
+      details.push(
+        `Cited in ${articleCount} news article${articleCount === 1 ? '' : 's'}.`,
+      );
+    if (!details.length)
+      details.push(
+        'Machine-coded from news reports; open the linked articles below for full details.',
+      );
+
+    const links = rawUrls.slice(0, 3).map((href) => ({
+      label: `Read on ${hostLabel(href)}`,
+      url: href,
+    }));
+    const searchQuery = headline
+      ? headline.split(' ').slice(0, 8).join(' ')
+      : [base, region, country].filter(Boolean).join(' ');
+    links.push({
+      label: rawUrls.length ? 'More news articles' : 'Search news articles',
+      url: googleNewsSearchUrl(searchQuery),
+    });
+
     items.push({
       category: 'conflict',
       title: fat > 0 ? `${base} (${fat} reported killed)` : base,
-      ...(region ? { summary: `Area: ${region}` } : {}),
+      summary: details.join(' '),
       time: new Date(ms).toISOString(),
       source: json.verified ? 'ACLED' : 'GDELT events (unverified)',
-      url,
-      urlLabel: directUrl ? 'Read report' : 'Search news',
-      lat: e.lat,
-      lon: e.lon,
-      layer: 'conflict-events',
-      flyHeight: 80_000,
-      weight: fat + (Number(e.articles) || 0) / 2,
+      url: links[0].url,
+      urlLabel: links[0].label,
+      links,
+      weight: fat + articleCount / 2,
     });
   }
   return items;
@@ -286,7 +372,7 @@ export function itemsFromAircraft(
   country,
   nowMs,
   within = always,
-  { regionLookup = null } = {},
+  { regionLookup = null, countryView = null } = {},
 ) {
   const ac = Array.isArray(json?.ac) ? json.ac : [];
   const time = new Date(nowMs).toISOString();
@@ -327,7 +413,8 @@ export function itemsFromAircraft(
         lat: a.lat,
         lon: a.lon,
         layer: 'military',
-        flyHeight: 150_000,
+        flyHeight: 450_000,
+        mapLabel: 'Show aircraft on map',
         weight: EMERGENCY_SQUAWK[squawk] ? 30 : 5,
       });
     } else plain.push(a);
@@ -344,10 +431,11 @@ export function itemsFromAircraft(
       source: 'ADS-B (adsb.lol / adsb.fi)',
       url: adsbExchangeUrl({ lat: lead.lat, lon: lead.lon }),
       urlLabel: 'Live radar (ADS-B)',
-      lat: lead.lat,
-      lon: lead.lon,
+      lat: countryView?.lat ?? lead.lat,
+      lon: countryView?.lon ?? lead.lon,
       layer: 'military',
-      flyHeight: 220_000,
+      flyHeight: countryView?.height ?? 1_700_000,
+      mapLabel: 'Show all military aircraft on map',
     });
   }
   return items;
@@ -360,7 +448,7 @@ export function itemsFromGpsJam(
   country,
   nowMs,
   within = always,
-  { regionLookup = null } = {},
+  { regionLookup = null, countryView = null } = {},
 ) {
   const cells = Array.isArray(json?.cells) ? json.cells : [];
   return cells
@@ -386,10 +474,11 @@ export function itemsFromGpsJam(
         source: 'GPS-quality inference',
         url: gpsJamUrl(lat, lon),
         urlLabel: 'Open GPSJAM map',
-        lat,
-        lon,
+        lat: countryView?.lat ?? lat,
+        lon: countryView?.lon ?? lon,
         layer: 'gps-interference',
-        flyHeight: 250_000,
+        flyHeight: countryView?.height ?? 1_200_000,
+        mapLabel: 'Show GPS layer on map',
         weight: c.level === 'high' ? 15 : 5,
       };
     });
@@ -407,7 +496,7 @@ export function itemsFromSatellites(
   label,
   within = always,
   maxSats = 800,
-  { regionLookup = null } = {},
+  { regionLookup = null, countryView = null } = {},
 ) {
   const lines = String(tleText ?? '')
     .split(/\r?\n/)
@@ -476,10 +565,11 @@ export function itemsFromSatellites(
       url: primary.url,
       urlLabel: primary.label,
       ...(links.length > 1 ? { links } : {}),
-      lat: lead.lat,
-      lon: lead.lon,
+      lat: countryView?.lat ?? lead.lat,
+      lon: countryView?.lon ?? lead.lon,
       layer: label === 'military' ? 'military-satellites' : 'satellites',
-      flyHeight: 1_800_000,
+      flyHeight: Math.max(countryView?.height ?? 2_400_000, 2_400_000),
+      mapLabel: 'Show satellites on map',
     },
   ];
 }
@@ -511,7 +601,7 @@ export function itemsFromFires(
   country,
   nowMs,
   within = always,
-  { regionLookup = null, plantLookup = null } = {},
+  { regionLookup = null, plantLookup = null, countryView = null } = {},
 ) {
   const fires = (Array.isArray(json?.fires) ? json.fires : []).filter(
     (f) =>
@@ -568,10 +658,11 @@ export function itemsFromFires(
         { label: 'NASA FIRMS map', url: mapUrl },
         { label: 'Search plant incident news', url: newsUrl },
       ],
-      lat: lead.lat,
-      lon: lead.lon,
+      lat: countryView?.lat ?? lead.lat,
+      lon: countryView?.lon ?? lead.lon,
       layer: 'local-firms',
-      flyHeight: 35_000,
+      flyHeight: countryView?.height ?? 1_700_000,
+      mapLabel: 'Show all fires on map',
       weight: 4,
     });
   }
@@ -607,10 +698,11 @@ export function itemsFromFires(
         { label: 'NASA FIRMS map', url: mapUrl },
         { label: 'Search fire news', url: newsUrl },
       ],
-      lat: lead.lat,
-      lon: lead.lon,
+      lat: countryView?.lat ?? lead.lat,
+      lon: countryView?.lon ?? lead.lon,
       layer: 'local-firms',
-      flyHeight: 35_000,
+      flyHeight: countryView?.height ?? 1_700_000,
+      mapLabel: 'Show all fires on map',
       weight: 6,
     });
   }
@@ -772,18 +864,26 @@ export async function buildBriefing({
     for (const c of COUNTRIES) {
       const within = skyIn(c.code);
       const regionLookup = regionIn(c.code);
+      const countryView = c.view;
       const sats = (text, label, max) =>
         text
           ? itemsFromSatellites(text, c.bbox, c.name, t0, label, within, max, {
               regionLookup,
+              countryView,
             })
           : [];
       state.skyItems.set(c.code, [
         ...(mil
-          ? itemsFromAircraft(mil, c.bbox, c.name, t0, within, { regionLookup })
+          ? itemsFromAircraft(mil, c.bbox, c.name, t0, within, {
+              regionLookup,
+              countryView,
+            })
           : []),
         ...(gps
-          ? itemsFromGpsJam(gps, c.bbox, c.name, t0, within, { regionLookup })
+          ? itemsFromGpsJam(gps, c.bbox, c.name, t0, within, {
+              regionLookup,
+              countryView,
+            })
           : []),
         ...sats(tle, 'military'),
         ...sats(stations, 'space station'),
@@ -804,6 +904,7 @@ export async function buildBriefing({
           itemsFromFires(body, c.bbox, c.name, t0, strictIn(c.code), {
             regionLookup: regionIn(c.code),
             plantLookup: plantIn(c.code),
+            countryView: c.view,
           }),
         );
       return { name: 'nasa-firms', status: 'ok' };

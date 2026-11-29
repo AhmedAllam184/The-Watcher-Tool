@@ -94,7 +94,9 @@ export function adsbLolProxy({ backups = DEFAULT_MILITARY_BACKUPS } = {}) {
             backup.name,
             Date.now() + cooldownFor(upstream, Date.now()),
           );
-          console.warn(`[military backup ${backup.name}] upstream ${upstream.status}`);
+          console.warn(
+            `[military backup ${backup.name}] upstream ${upstream.status}`,
+          );
           continue;
         }
         const body = await upstream.text();
@@ -105,7 +107,10 @@ export function adsbLolProxy({ backups = DEFAULT_MILITARY_BACKUPS } = {}) {
         return true;
       } catch (error) {
         _backupCooldown.set(backup.name, Date.now() + SERVER_ERROR_COOLDOWN_MS);
-        console.warn(`[military backup ${backup.name}]`, error?.message || error);
+        console.warn(
+          `[military backup ${backup.name}]`,
+          error?.message || error,
+        );
       }
     }
     return false;
@@ -214,5 +219,8 @@ export function adsbLolProxy({ backups = DEFAULT_MILITARY_BACKUPS } = {}) {
 
 /** Open readsb-compatible military feeds tried when adsb.lol is unavailable. */
 export const DEFAULT_MILITARY_BACKUPS = Object.freeze([
-  Object.freeze({ name: 'adsb.fi', url: 'https://opendata.adsb.fi/api/v2/mil' }),
+  Object.freeze({
+    name: 'adsb.fi',
+    url: 'https://opendata.adsb.fi/api/v2/mil',
+  }),
 ]);

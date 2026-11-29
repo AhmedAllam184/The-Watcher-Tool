@@ -17,7 +17,10 @@ export const PICK_THROUGH_LIMIT = 6;
  */
 export function isTilePick(picked, Cesium) {
   if (!picked) return false;
-  if (Cesium.Cesium3DTileFeature && picked instanceof Cesium.Cesium3DTileFeature)
+  if (
+    Cesium.Cesium3DTileFeature &&
+    picked instanceof Cesium.Cesium3DTileFeature
+  )
     return true;
   const primitive = picked.primitive;
   return Boolean(

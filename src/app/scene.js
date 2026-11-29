@@ -84,8 +84,7 @@ export async function createApplicationScene({
   const startStack =
     readRememberedMapStack() ||
     (hasPhotorealCredentials ? 'photoreal' : DEFAULT_MAP_STACK_ID);
-  const eagerPhotoreal =
-    !hasPhotorealCredentials || startStack === 'photoreal';
+  const eagerPhotoreal = !hasPhotorealCredentials || startStack === 'photoreal';
   loaderStatus.textContent = eagerPhotoreal
     ? hasPhotorealCredentials
       ? 'Loading Google 3D Tiles...'

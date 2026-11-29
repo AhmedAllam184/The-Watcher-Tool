@@ -417,7 +417,9 @@ test('military cooldown bounds untrusted Retry-After and defaults server errors'
           headers: { 'Retry-After': raw },
         }),
     );
-    const result = await install(providers.adsbLolProxy({ backups: [] }))('/api/military');
+    const result = await install(providers.adsbLolProxy({ backups: [] }))(
+      '/api/military',
+    );
     assert.equal(Number(result.headers['retry-after']), seconds);
   }
 });
@@ -470,7 +472,10 @@ test('military route falls back to a backup feed when adsb.lol is rate limited',
   assert.equal(first.statusCode, 200);
   assert.equal(JSON.parse(first.body).ac[0].hex, 'fi0001');
   assert.equal(first.headers['x-feed-source'], 'backup-feed');
-  assert.deepEqual(urls, ['https://api.adsb.lol/v2/mil', 'https://backup.example/v2/mil']);
+  assert.deepEqual(urls, [
+    'https://api.adsb.lol/v2/mil',
+    'https://backup.example/v2/mil',
+  ]);
   // Inside adsb.lol's cooldown the backup is used directly, adsb.lol is not hit.
   now += 13_000;
   const cooling = await request('/api/military');

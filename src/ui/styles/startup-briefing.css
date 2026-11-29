@@ -61,11 +61,53 @@
   color: var(--accent);
 }
 .sb-sub {
-  margin: 14px 0 10px;
+  margin: 14px 0 8px;
   font-family: var(--font-mono);
   font-size: 12px;
   letter-spacing: 2px;
   text-transform: uppercase;
+  color: var(--accent);
+}
+.sb-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--glass-border);
+}
+.sb-filter-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sb-pill {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.6px;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease;
+}
+.sb-pill:hover,
+.sb-pill:focus-visible {
+  border-color: var(--accent);
+  color: var(--text-primary);
+  outline: none;
+}
+.sb-pill[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent-dim);
   color: var(--accent);
 }
 .sb-body {

@@ -29,14 +29,38 @@ export const GDELT_DEADLINE_MS = 8_000;
 export const LOCAL_TIMEOUT_MS = 20_000;
 /** A briefing with a failed source is rebuilt sooner. */
 export const PARTIAL_TTL_MS = 60_000;
+export const ALLOWED_HOURS = Object.freeze([6, 24, 48]);
+export const DEFAULT_HOURS = 24;
 const WEEK_MS = 7 * 24 * 3_600_000;
 const WINDOW_MS = 24 * 3_600_000;
 const GDELT_GAP_MS = 5_300;
 const GDELT_DOC_URL = 'https://api.gdeltproject.org/api/v2/doc/doc';
 const USGS_URL =
   'https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson';
+const RSS_FEEDS = Object.freeze([
+  Object.freeze({
+    name: 'BBC World',
+    url: 'https://feeds.bbci.co.uk/news/world/rss.xml',
+  }),
+  Object.freeze({
+    name: 'BBC Middle East',
+    url: 'https://feeds.bbci.co.uk/news/world/middle_east/rss.xml',
+  }),
+  Object.freeze({
+    name: 'Al Jazeera',
+    url: 'https://www.aljazeera.com/xml/rss/all.xml',
+  }),
+]);
 const TERMS =
   '(accident OR crash OR attack OR explosion OR missile OR drone OR alert OR warning OR fire OR flood OR protest OR killed)';
+
+export function normalizeHours(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_HOURS;
+  if (n <= 6) return 6;
+  if (n <= 24) return 24;
+  return 48;
+}
 
 export const COUNTRIES = Object.freeze([
   Object.freeze({
@@ -248,14 +272,99 @@ const titleCaseActor = (actor) =>
     .toLowerCase()
     .replace(/\b\w/g, (c) => c.toUpperCase());
 
-export function itemsFromUsgs(json, bbox, within = always) {
+const COUNTRY_MENTION = Object.freeze({
+  EG: /\b(egypt\w*|cairo|sinai|suez|giza|luxor|aswan|rafah|port said|ismailia|sharm el[- ]sheikh|hurghada)\b/i,
+  SA: /\b(saudi\w*|riyadh|jeddah|makkah|mecca|madinah|medina|dammam|khobar|dhahran|jubail|yanbu|jazan|jizan|najran|abha|aramco|houthi\w*|hawiyah|abqaiq)\b/i,
+});
+const FOREIGN_POLITICS_NOISE =
+  /\b(senate|congress|democrat\w*|republican\w*|schumer|pelosi|mcconnell|white house|capitol hill|gop|nfl|nba|mlb|oscar|grammy|box office)\b/i;
+const INCIDENT_WORDS =
+  /\b(attack\w*|clash\w*|strike\w*|airstrike\w*|missile\w*|drone\w*|bomb\w*|blast\w*|explos\w*|kill\w*|dead|death\w*|fire\w*|inferno|blaze|tanker|crash\w*|shelling|raid\w*|militant\w*|terror\w*|hostage\w*|shoot\w*|gunfire|war|troops|military|soldier\w*|police|arrest\w*|protest\w*|riot\w*|intercept\w*|artillery|weapon\w*|border|vessel|ship|hijack\w*|quake|earthquake|flood\w*|collapse\w*|security|defence|defense|crisis|emergency|evacuat\w*)\b/i;
+
+function isRelevantGdeltConflict({ code, headline, actors }) {
+  const actorText = actors.join(' ');
+  const combined = `${headline || ''} ${actorText}`;
+  const countryRe = code ? COUNTRY_MENTION[code] : null;
+  if (
+    FOREIGN_POLITICS_NOISE.test(combined) &&
+    (!countryRe || !countryRe.test(combined))
+  ) {
+    return false;
+  }
+  if (
+    /\b(united states|u\.s\.|senate|congress)\b/i.test(actorText) &&
+    countryRe &&
+    !countryRe.test(combined)
+  ) {
+    return false;
+  }
+  if (headline && !INCIDENT_WORDS.test(headline)) {
+    return false;
+  }
+  return true;
+}
+
+const decodeXmlEntities = (text) =>
+  String(text ?? '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/** Parse RSS 2.0 XML into briefing items. Pure, zero external dependencies. */
+export function itemsFromRss(xml, sourceName) {
+  const items = [];
+  const raw = String(xml ?? '');
+  const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  let match;
+  while ((match = itemRe.exec(raw)) !== null) {
+    const block = match[1];
+    const tag = (name) => {
+      const m = new RegExp(
+        `<${name}\\b[^>]*>([\\s\\S]*?)<\\/${name}>`,
+        'i',
+      ).exec(block);
+      return m ? decodeXmlEntities(m[1]) : '';
+    };
+    const title = tag('title');
+    const link = tag('link');
+    const desc = tag('description');
+    const pubDate = tag('pubDate');
+    const ms = Date.parse(pubDate);
+    if (!title || !Number.isFinite(ms)) continue;
+    const url = /^https?:\/\//i.test(link) ? link : undefined;
+    items.push({
+      category: categorize(title),
+      title: title.slice(0, 200),
+      ...(desc ? { summary: desc.slice(0, 240) } : {}),
+      time: new Date(ms).toISOString(),
+      source: sourceName,
+      ...(url ? { url, urlLabel: `Read on ${hostLabel(url)}` } : {}),
+    });
+  }
+  return items;
+}
+
+export function itemsFromUsgs(
+  json,
+  bbox,
+  within = always,
+  { minMag = 3, countryView = null } = {},
+) {
   const features = Array.isArray(json?.features) ? json.features : [];
   const items = [];
   for (const f of features) {
     const [lon, lat] = f?.geometry?.coordinates ?? [];
     const p = f?.properties ?? {};
     if (!Number.isFinite(lat) || !Number.isFinite(lon) || !p.time) continue;
-    if (!inBox(lat, lon, bbox) || !(p.mag >= 3) || !within(lat, lon)) continue;
+    if (bbox && !inBox(lat, lon, bbox)) continue;
+    if (!(p.mag >= minMag) || !within(lat, lon)) continue;
     const url = /^https?:\/\//i.test(p.url ?? '')
       ? p.url
       : googleNewsSearchUrl(`earthquake ${p.place || ''}`.trim());
@@ -268,12 +377,12 @@ export function itemsFromUsgs(json, bbox, within = always) {
       urlLabel: /^https?:\/\/earthquake\.usgs\.gov/i.test(url)
         ? 'USGS report'
         : 'Search news',
-      lat,
-      lon,
+      lat: countryView?.lat ?? lat,
+      lon: countryView?.lon ?? lon,
       layer: 'earthquakes',
-      flyHeight: 400_000,
+      flyHeight: countryView?.height ?? 400_000,
       mapLabel: 'Show earthquakes on map',
-      weight: (Number(p.mag) - 3) * 8,
+      weight: (Number(p.mag) - minMag) * 8,
     });
   }
   return items;
@@ -282,7 +391,7 @@ export function itemsFromUsgs(json, bbox, within = always) {
 export function itemsFromConflicts(
   json,
   within = always,
-  { country = '', regionLookup = null } = {},
+  { code = '', country = '', regionLookup = null } = {},
 ) {
   const events = Array.isArray(json?.events) ? json.events : [];
   const items = [];
@@ -308,12 +417,21 @@ export function itemsFromConflicts(
     const headline =
       rawUrls.map(headlineFromUrl).find(Boolean) ||
       (e.notes ? String(e.notes).trim().slice(0, 220) : null);
-
-    const details = [];
-    if (headline) details.push(`What happened: ${headline}.`);
     const actors = Array.isArray(e.actors)
       ? e.actors.map(titleCaseActor).filter(Boolean)
       : [];
+
+    // Drop obvious machine-coded GDELT false positives (e.g. US Senate votes
+    // geocoded to Alexandria, Egypt because of Alexandria, Virginia).
+    if (
+      !json.verified &&
+      !isRelevantGdeltConflict({ code, headline, actors })
+    ) {
+      continue;
+    }
+
+    const details = [];
+    if (headline) details.push(`What happened: ${headline}.`);
     if (actors.length) details.push(`Involving: ${actors.join(', ')}.`);
     const rawLocation =
       e.location && !/\?/.test(e.location) ? e.location : null;
@@ -593,10 +711,35 @@ const topCounts = (counts, limit = 4) =>
 const strongestFire = (list) =>
   list.reduce((a, f) => ((f.frp ?? 0) > (a.frp ?? 0) ? f : a));
 
+const fireAcqMs = (f) => {
+  const d = String(f?.acqDate ?? '').trim();
+  const t = String(f?.acqTime ?? '')
+    .trim()
+    .padStart(4, '0');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || !/^\d{4}$/.test(t)) return null;
+  const ms = Date.parse(`${d}T${t.slice(0, 2)}:${t.slice(2, 4)}:00Z`);
+  return Number.isFinite(ms) ? ms : null;
+};
+
 /**
- * Active fires (NASA FIRMS) inside a country, split into detections near known
- * industrial/energy plants and other hotspots, with governorate/province names
- * and direct NASA FIRMS map + news search links.
+ * High-confidence or high-intensity fires (>= 10 MW FRP or high confidence),
+ * filtering out routine low-intensity agricultural smoke and background noise.
+ */
+const isIncidentFire = (f) => {
+  if (Number(f?.frp) >= 10) return true;
+  const raw = String(f?.confidence ?? '')
+    .trim()
+    .toLowerCase();
+  if (raw === 'h' || raw === 'high') return true;
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 75;
+};
+
+/**
+ * New incident-worthy active fires (NASA FIRMS) inside a country:
+ * excludes routine industrial/refinery/oil-gas plant flares and low-intensity
+ * background heat, keeping only high-confidence or >= 10 MW detections within
+ * the requested time window.
  */
 export function itemsFromFires(
   json,
@@ -604,96 +747,58 @@ export function itemsFromFires(
   country,
   nowMs,
   within = always,
-  { regionLookup = null, plantLookup = null, countryView = null } = {},
+  {
+    regionLookup = null,
+    plantLookup = null,
+    countryView = null,
+    windowMs = WINDOW_MS,
+  } = {},
 ) {
-  const fires = (Array.isArray(json?.fires) ? json.fires : []).filter(
-    (f) =>
-      Number.isFinite(f?.lat) &&
-      Number.isFinite(f?.lon) &&
-      inBox(f.lat, f.lon, bbox) &&
-      within(f.lat, f.lon),
-  );
+  const cutoff = nowMs - windowMs;
+  const fires = (Array.isArray(json?.fires) ? json.fires : []).filter((f) => {
+    if (!Number.isFinite(f?.lat) || !Number.isFinite(f?.lon)) return false;
+    if (!inBox(f.lat, f.lon, bbox) || !within(f.lat, f.lon)) return false;
+    if (plantLookup && plantLookup(f.lat, f.lon)) return false;
+    if (!isIncidentFire(f)) return false;
+    const acq = fireAcqMs(f);
+    if (acq !== null && acq < cutoff) return false;
+    return true;
+  });
   if (!fires.length) return [];
 
-  const time = new Date(nowMs).toISOString();
-  const plantFires = [];
-  const otherFires = [];
-  const plantCounts = new Map();
-  const otherRegions = new Map();
-  const allRegions = new Map();
-
-  for (const f of fires) {
+  const regions = new Map();
+  let newestMs = 0;
+  const enriched = fires.map((f) => {
     const region = regionLookup ? regionLookup(f.lat, f.lon) : null;
-    if (region) allRegions.set(region, (allRegions.get(region) ?? 0) + 1);
-    const plant = plantLookup ? plantLookup(f.lat, f.lon) : null;
-    if (plant) {
-      plantFires.push({ ...f, plant: plant.name, region });
-      plantCounts.set(plant.name, (plantCounts.get(plant.name) ?? 0) + 1);
-    } else {
-      otherFires.push({ ...f, region });
-      if (region) otherRegions.set(region, (otherRegions.get(region) ?? 0) + 1);
-    }
-  }
+    if (region) regions.set(region, (regions.get(region) ?? 0) + 1);
+    const acq = fireAcqMs(f);
+    if (acq && acq > newestMs) newestMs = acq;
+    return { ...f, region };
+  });
 
-  const out = [];
-
-  if (plantFires.length) {
-    const lead = strongestFire(plantFires);
-    const topPlants = topCounts(plantCounts, 3);
-    const areaList = topPlants.map(([name, n]) => `${name} (${n})`).join(', ');
-    const frpNote =
-      Number.isFinite(lead.frp) && lead.frp > 0
-        ? ` · Strongest: ${lead.frp.toFixed(1)} MW`
-        : '';
-    const mapUrl = firmsMapUrl(lead.lat, lead.lon);
-    const newsUrl = googleNewsSearchUrl(
-      `${country} (fire OR explosion) (plant OR refinery OR factory OR industrial)`,
-    );
-    out.push({
-      category: 'fire',
-      title: `${plantFires.length} heat detection${plantFires.length === 1 ? '' : 's'} near plants in ${country}`,
-      summary: `Industrial / energy sites (may include routine gas flares): ${areaList}${frpNote}`,
-      time,
-      source: 'NASA FIRMS',
-      url: mapUrl,
-      urlLabel: 'NASA FIRMS map',
-      links: [
-        { label: 'NASA FIRMS map', url: mapUrl },
-        { label: 'Search plant incident news', url: newsUrl },
-      ],
-      lat: countryView?.lat ?? lead.lat,
-      lon: countryView?.lon ?? lead.lon,
-      layer: 'local-firms',
-      flyHeight: countryView?.height ?? 1_700_000,
-      mapLabel: 'Show all fires on map',
-      weight: 4,
-    });
-  }
-
-  if (otherFires.length) {
-    const lead = strongestFire(otherFires);
-    const regionMap = otherRegions.size ? otherRegions : allRegions;
-    const topAreas = topCounts(regionMap, 4);
-    const headlineAreas = topAreas
-      .slice(0, 2)
-      .map(([name]) => name)
-      .join(', ');
-    const areaBreakdown = topAreas.length
-      ? `Top areas: ${topAreas.map(([name, n]) => `${name} (${n})`).join(', ')}`
-      : 'Satellite heat detections in the last 24 h';
-    const leadWhere = lead.region
-      ? ` · Strongest: ${lead.region}${Number.isFinite(lead.frp) && lead.frp > 0 ? ` (${lead.frp.toFixed(1)} MW)` : ''}`
+  const lead = strongestFire(enriched);
+  const topAreas = topCounts(regions, 4);
+  const headlineAreas = topAreas
+    .slice(0, 2)
+    .map(([name]) => name)
+    .join(', ');
+  const areaBreakdown = topAreas.length
+    ? `Areas: ${topAreas.map(([name, n]) => `${name} (${n})`).join(', ')}`
+    : 'High-intensity satellite fire detections';
+  const peakNote =
+    Number.isFinite(lead.frp) && lead.frp > 0
+      ? ` · Peak: ${lead.frp.toFixed(1)} MW${lead.region ? ` (${lead.region})` : ''}`
       : '';
-    const mapUrl = firmsMapUrl(lead.lat, lead.lon);
-    const newsUrl = googleNewsSearchUrl(
-      [country, 'fire', topAreas[0]?.[0]].filter(Boolean).join(' '),
-    );
-    const countLabel = plantFires.length ? 'other active' : 'active';
-    out.push({
+  const mapUrl = firmsMapUrl(lead.lat, lead.lon);
+  const newsUrl = googleNewsSearchUrl(
+    [country, 'fire', topAreas[0]?.[0]].filter(Boolean).join(' '),
+  );
+  return [
+    {
       category: 'fire',
-      title: `${otherFires.length} ${countLabel} fire${otherFires.length === 1 ? '' : 's'} in ${country}${headlineAreas ? ` — ${headlineAreas}` : ''}`,
-      summary: `${areaBreakdown}${leadWhere}`,
-      time,
+      title: `${enriched.length} significant new fire${enriched.length === 1 ? '' : 's'} in ${country}${headlineAreas ? ` — ${headlineAreas}` : ''}`,
+      summary: `${areaBreakdown}${peakNote} · Excludes routine industrial/oil-gas flares`,
+      time: new Date(newestMs || nowMs).toISOString(),
       source: 'NASA FIRMS',
       url: mapUrl,
       urlLabel: 'NASA FIRMS map',
@@ -707,19 +812,18 @@ export function itemsFromFires(
       flyHeight: countryView?.height ?? 1_700_000,
       mapLabel: 'Show all fires on map',
       weight: 6,
-    });
-  }
-
-  return out;
+    },
+  ];
 }
 
 export const newState = () => ({
   gdelt: new Map(),
+  rss: [],
   usgs: null,
   conflicts: new Map(),
   sky: new Map(),
   skyItems: new Map(),
-  fires: new Map(),
+  fires: null,
   lastGdeltAt: 0,
 });
 
@@ -751,7 +855,13 @@ export async function buildBriefing({
   state = newState(),
   localGet = null,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  hours = DEFAULT_HOURS,
 } = {}) {
+  const safeHours = normalizeHours(hours);
+  const windowMs = safeHours * 3_600_000;
+  const gdeltSpan = `${safeHours}h`;
+  const conflictDays = safeHours > 24 ? 7 : 1;
+
   // GDELT DOC allows about one request per 5 s: run the countries in order.
   const gdeltStatus = [];
   const gdeltTask = async () => {
@@ -763,7 +873,7 @@ export async function buildBriefing({
         query: c.query,
         mode: 'artlist',
         format: 'json',
-        timespan: '24h',
+        timespan: gdeltSpan,
         maxrecords: '40',
         sort: 'datedesc',
       })}`;
@@ -796,6 +906,35 @@ export async function buildBriefing({
     };
   };
 
+  const rssSource = async () => {
+    const settled = await Promise.all(
+      RSS_FEEDS.map(async (feed) => {
+        try {
+          const res = await fetchImpl(feed.url, {
+            headers: { 'User-Agent': WATCHER_USER_AGENT },
+            signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return itemsFromRss(await res.text(), feed.name);
+        } catch {
+          return null;
+        }
+      }),
+    );
+    const fresh = settled.filter(Array.isArray).flat();
+    if (fresh.length) {
+      state.rss = fresh;
+      return {
+        name: 'world-rss',
+        status: settled.every(Array.isArray) ? 'ok' : 'partial',
+      };
+    }
+    return {
+      name: 'world-rss',
+      status: state.rss.length ? 'stale' : 'failed',
+    };
+  };
+
   const usgsSource = async () => {
     try {
       state.usgs = await getJson(fetchImpl, USGS_URL);
@@ -815,9 +954,11 @@ export async function buildBriefing({
           state.conflicts.set(
             c.code,
             itemsFromConflicts(
-              await localGet(`/api/conflicts?days=1&bbox=${c.bbox.join(',')}`),
+              await localGet(
+                `/api/conflicts?days=${conflictDays}&bbox=${c.bbox.join(',')}`,
+              ),
               strictIn(c.code),
-              { country: c.name, regionLookup: regionIn(c.code) },
+              { code: c.code, country: c.name, regionLookup: regionIn(c.code) },
             ),
           );
           return true;
@@ -899,65 +1040,87 @@ export async function buildBriefing({
   // FIRMS needs a key: without one the route answers 503 and is left out.
   const firesSource = async () => {
     try {
-      const body = await localGet('/api/firms');
-      const t0 = now();
-      for (const c of COUNTRIES)
-        state.fires.set(
-          c.code,
-          itemsFromFires(body, c.bbox, c.name, t0, strictIn(c.code), {
-            regionLookup: regionIn(c.code),
-            plantLookup: plantIn(c.code),
-            countryView: c.view,
-          }),
-        );
+      state.fires = await localGet('/api/firms');
       return { name: 'nasa-firms', status: 'ok' };
     } catch {
-      return state.fires.size ? { name: 'nasa-firms', status: 'stale' } : null;
+      return state.fires ? { name: 'nasa-firms', status: 'stale' } : null;
     }
   };
 
-  const [gdelt, usgs, conflicts, sky, fires] = await Promise.all([
+  const [gdelt, rss, usgs, conflicts, sky, fires] = await Promise.all([
     gdeltSource(),
+    rssSource(),
     usgsSource(),
     localGet ? conflictSource() : null,
     localGet ? skySources() : [],
     localGet ? firesSource() : null,
   ]);
-  const sources = [gdelt, usgs, ...(conflicts ? [conflicts] : []), ...sky];
+  const sources = [gdelt, rss, usgs, ...(conflicts ? [conflicts] : []), ...sky];
   if (fires) sources.push(fires);
 
   const t = now();
+  const countries = COUNTRIES.map((c) => {
+    const quakes = state.usgs
+      ? itemsFromUsgs(state.usgs, c.bbox, strictIn(c.code))
+      : [];
+    const countryRss = state.rss.filter((item) =>
+      COUNTRY_MENTION[c.code]?.test(`${item.title} ${item.summary ?? ''}`),
+    );
+    const countryFires = state.fires
+      ? itemsFromFires(state.fires, c.bbox, c.name, t, strictIn(c.code), {
+          regionLookup: regionIn(c.code),
+          plantLookup: plantIn(c.code),
+          countryView: c.view,
+          windowMs,
+        })
+      : [];
+    let items = mergeItems(
+      [
+        state.gdelt.get(c.code) ?? [],
+        countryRss,
+        quakes,
+        state.conflicts.get(c.code) ?? [],
+        countryFires,
+      ],
+      { now: t, windowMs },
+    );
+    if (!items.length)
+      items = mergeItems([quakes], {
+        now: t,
+        max: 2,
+        windowMs: WEEK_MS,
+      }).map((item) => ({ ...item, title: `Past week: ${item.title}` }));
+    return {
+      code: c.code,
+      name: c.name,
+      items,
+      sky: mergeItems([state.skyItems.get(c.code) ?? []], {
+        now: t,
+        max: MAX_SKY_ITEMS,
+        windowMs,
+      }),
+    };
+  });
+
+  const worldQuakes = state.usgs
+    ? itemsFromUsgs(state.usgs, null, always, { minMag: 5.5 })
+    : [];
+  const worldItems = mergeItems([state.rss, worldQuakes], {
+    now: t,
+    max: MAX_ITEMS_PER_COUNTRY,
+    windowMs,
+  });
+  countries.push({
+    code: 'WORLD',
+    name: 'World News',
+    items: worldItems,
+    sky: [],
+  });
+
   return {
     generatedAt: new Date(t).toISOString(),
-    countries: COUNTRIES.map((c) => {
-      const quakes = state.usgs
-        ? itemsFromUsgs(state.usgs, c.bbox, strictIn(c.code))
-        : [];
-      let items = mergeItems(
-        [
-          state.gdelt.get(c.code) ?? [],
-          quakes,
-          state.conflicts.get(c.code) ?? [],
-          state.fires.get(c.code) ?? [],
-        ],
-        { now: t },
-      );
-      if (!items.length)
-        items = mergeItems([quakes], {
-          now: t,
-          max: 2,
-          windowMs: WEEK_MS,
-        }).map((item) => ({ ...item, title: `Past week: ${item.title}` }));
-      return {
-        code: c.code,
-        name: c.name,
-        items,
-        sky: mergeItems([state.skyItems.get(c.code) ?? []], {
-          now: t,
-          max: MAX_SKY_ITEMS,
-        }),
-      };
-    }),
+    hours: safeHours,
+    countries,
     sources,
   };
 }
@@ -965,8 +1128,8 @@ export async function buildBriefing({
 /** Plugin factory. `fetchImpl`/`now` are injectable for tests. */
 export function briefingProxy({ fetchImpl = fetch, now = Date.now } = {}) {
   const state = newState();
-  let cached = null;
-  let inFlight = null;
+  const cacheByHours = new Map();
+  const inFlightByHours = new Map();
 
   const install = (server) => {
     server.middlewares.use('/api/briefing', async (req, res) => {
@@ -980,6 +1143,9 @@ export function briefingProxy({ fetchImpl = fetch, now = Date.now } = {}) {
       try {
         if (req.method && req.method !== 'GET' && req.method !== 'HEAD')
           return send(405, { error: 'method not allowed' });
+        const parsed = new URL(String(req.url || '/'), 'http://localhost');
+        const hours = normalizeHours(parsed.searchParams.get('hours'));
+        const cached = cacheByHours.get(hours);
         if (cached && now() - cached.at < cached.ttl)
           return send(200, cached.body);
         const port = req.socket?.localPort;
@@ -998,22 +1164,31 @@ export function briefingProxy({ fetchImpl = fetch, now = Date.now } = {}) {
               return text ? body : JSON.parse(body);
             }
           : null;
-        inFlight ??= buildBriefing({ fetchImpl, now, state, localGet })
-          .then((body) => {
-            // Never replace a good briefing with an entirely failed one.
-            const allFailed = body.sources.every((s) => s.status === 'failed');
-            const anyFailed = body.sources.some((s) => s.status === 'failed');
-            const ttl = anyFailed ? PARTIAL_TTL_MS : BRIEFING_TTL_MS;
-            if (!(allFailed && cached)) cached = { at: now(), body, ttl };
-            return cached.body;
-          })
-          .finally(() => {
-            inFlight = null;
-          });
-        return send(200, await inFlight);
+        let pending = inFlightByHours.get(hours);
+        if (!pending) {
+          pending = buildBriefing({ fetchImpl, now, state, localGet, hours })
+            .then((body) => {
+              // Never replace a good briefing with an entirely failed one.
+              const allFailed = body.sources.every(
+                (s) => s.status === 'failed',
+              );
+              const anyFailed = body.sources.some((s) => s.status === 'failed');
+              const ttl = anyFailed ? PARTIAL_TTL_MS : BRIEFING_TTL_MS;
+              const prev = cacheByHours.get(hours);
+              if (!(allFailed && prev))
+                cacheByHours.set(hours, { at: now(), body, ttl });
+              return cacheByHours.get(hours).body;
+            })
+            .finally(() => {
+              inFlightByHours.delete(hours);
+            });
+          inFlightByHours.set(hours, pending);
+        }
+        return send(200, await pending);
       } catch (err) {
         console.error('[briefing] request failed:', err?.name || 'error');
-        if (cached) return send(200, cached.body);
+        const fallback = cacheByHours.get(DEFAULT_HOURS);
+        if (fallback) return send(200, fallback.body);
         return send(502, { error: 'briefing unavailable', transient: true });
       }
     });

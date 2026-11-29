@@ -279,7 +279,12 @@ test('buildBriefing fills the sky group from local routes and degrades per route
 
 import { inCountry, regionOf } from './briefingBorders.js';
 import { matchNearbyPlant } from './briefingPlants.js';
-import { itemsFromConflicts, itemsFromFires } from './briefing.js';
+import {
+  itemsFromConflicts,
+  itemsFromFires,
+  itemsFromRss,
+  normalizeHours,
+} from './briefing.js';
 
 test('inCountry uses real borders: Israel and Palestine are in neither', () => {
   for (const [lat, lon] of [
@@ -325,8 +330,8 @@ test('conflict and fire items are filtered by the country border', () => {
   const fires = itemsFromFires(
     {
       fires: [
-        { lat: 31.5, lon: 34.47, frp: 9 },
-        { lat: 30.04, lon: 31.24, frp: 3 },
+        { lat: 31.5, lon: 34.47, frp: 25, confidence: 'h' },
+        { lat: 30.04, lon: 31.24, frp: 15, confidence: 'h' },
       ],
     },
     [24.7, 22, 36.9, 31.7],
@@ -335,12 +340,12 @@ test('conflict and fire items are filtered by the country border', () => {
     (la, lo) => inCountry('EG', la, lo),
   );
   assert.equal(fires.length, 1);
-  assert.match(fires[0].title, /^1 active fire in Egypt/);
+  assert.match(fires[0].title, /^1 significant new fire in Egypt/);
   assert.equal(fires[0].layer, 'local-firms');
   assert.match(fires[0].url, /firms\.modaps\.eosdis\.nasa\.gov\/map/);
 });
 
-test('regionOf and matchNearbyPlant locate fires and separate plant detections', () => {
+test('itemsFromFires excludes routine plant flares and low-intensity background heat', () => {
   assert.equal(regionOf('EG', 30.04, 31.24), 'Cairo');
   assert.equal(regionOf('SA', 24.71, 46.68), 'Riyadh');
   assert.match(
@@ -353,9 +358,9 @@ test('regionOf and matchNearbyPlant locate fires and separate plant detections',
   const items = itemsFromFires(
     {
       fires: [
-        { lat: 29.97, lon: 32.55, frp: 9.5 }, // Suez industrial/refinery
-        { lat: 22.56, lon: 31.04, frp: 7.2 }, // New Valley (Toshka)
-        { lat: 30.79, lon: 31.0, frp: 4.1 }, // Gharbia
+        { lat: 29.97, lon: 32.55, frp: 45, confidence: 'h' }, // Suez plant -> excluded
+        { lat: 22.56, lon: 31.04, frp: 4.1, confidence: 'n' }, // low FRP -> excluded
+        { lat: 30.79, lon: 31.0, frp: 18.4, confidence: 'h' }, // Gharbia incident -> kept
       ],
     },
     EG_BOX,
@@ -367,17 +372,67 @@ test('regionOf and matchNearbyPlant locate fires and separate plant detections',
       plantLookup: (la, lo) => matchNearbyPlant('EG', la, lo),
     },
   );
-  assert.equal(items.length, 2);
-  const plantItem = items.find((i) => /near plants/i.test(i.title));
-  const otherItem = items.find((i) => /other active fires/i.test(i.title));
-  assert.ok(plantItem);
-  assert.ok(otherItem);
-  assert.match(plantItem.summary, /Suez & Ain Sokhna/);
-  assert.equal(plantItem.layer, 'local-firms');
-  assert.equal(plantItem.links.length, 2);
-  assert.match(otherItem.summary, /New Valley/);
-  assert.match(otherItem.summary, /Gharbia/);
-  assert.match(otherItem.url, /firms\.modaps\.eosdis\.nasa\.gov\/map/);
+  assert.equal(items.length, 1);
+  assert.match(items[0].title, /^1 significant new fire in Egypt — Gharbia/);
+  assert.match(items[0].summary, /Excludes routine industrial\/oil-gas flares/);
+  assert.equal(items[0].layer, 'local-firms');
+  assert.equal(items[0].links.length, 2);
+});
+
+test('GDELT false-positive filter drops US Senate noise geocoded to Alexandria, Egypt', () => {
+  const conflicts = itemsFromConflicts(
+    {
+      verified: false,
+      fetchedAt: new Date(NOW).toISOString(),
+      events: [
+        {
+          lat: 31.2,
+          lon: 29.9,
+          title: 'Armed clash · Alexandria, Egypt',
+          location: 'Alexandria, Al Iskandariyah, Egypt',
+          actors: ['SENATE', 'UNITED STATES'],
+          articles: 10,
+          date: iso(1),
+          url: 'https://www.pressdemocrat.com/2026/11/28/chuck-schumer-will-likely-keep-his-job-the-vote-against-him-is-what-matters/',
+        },
+        {
+          lat: 30.05,
+          lon: 31.25,
+          title: 'Armed clash · Cairo, Egypt',
+          location: 'Cairo, Egypt',
+          actors: ['EGYPTIAN', 'TANKER'],
+          articles: 3,
+          date: iso(1),
+          url: 'https://www.africanews.com/2026/11/28/cairo-mourns-31-victims-of-deadly-fuel-tanker-inferno/',
+        },
+      ],
+    },
+    () => true,
+    {
+      code: 'EG',
+      country: 'Egypt',
+      regionLookup: (la, lo) => regionOf('EG', la, lo),
+    },
+  );
+  assert.equal(conflicts.length, 1);
+  assert.match(conflicts[0].summary, /Cairo mourns 31 victims/);
+});
+
+test('itemsFromRss parses RSS items and normalizeHours clamps to 6, 24, 48', () => {
+  assert.equal(normalizeHours(undefined), 24);
+  assert.equal(normalizeHours('6'), 6);
+  assert.equal(normalizeHours('48'), 48);
+  assert.equal(normalizeHours('999'), 48);
+  const xml = `<?xml version="1.0"?><rss><channel><item>
+    <title><![CDATA[Major storm hits Red Sea coast]]></title>
+    <link>https://www.bbc.co.uk/news/world-12345</link>
+    <description><![CDATA[Authorities issued flood warnings.]]></description>
+    <pubDate>Sun, 29 Nov 2026 09:00:00 GMT</pubDate>
+  </item></channel></rss>`;
+  const items = itemsFromRss(xml, 'BBC World');
+  assert.equal(items.length, 1);
+  assert.equal(items[0].category, 'alert');
+  assert.equal(items[0].urlLabel, 'Read on bbc.co.uk');
 });
 
 test('every sky and conflict item includes an informative link and map layer', () => {

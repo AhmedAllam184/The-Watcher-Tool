@@ -4,6 +4,17 @@
 
 export const BRIEFING_ENDPOINT = '/api/briefing';
 export const BRIEFING_TIMEOUT_MS = 30_000;
+export const BRIEFING_SCOPES = Object.freeze([
+  Object.freeze({ id: 'ALL', label: 'All' }),
+  Object.freeze({ id: 'EG', label: 'Egypt' }),
+  Object.freeze({ id: 'SA', label: 'Saudi Arabia' }),
+  Object.freeze({ id: 'WORLD', label: 'World' }),
+]);
+export const BRIEFING_WINDOWS = Object.freeze([
+  Object.freeze({ hours: 6, label: '6h' }),
+  Object.freeze({ hours: 24, label: '24h' }),
+  Object.freeze({ hours: 48, label: '2 days' }),
+]);
 
 const CATEGORY_LABEL = Object.freeze({
   conflict: 'CONFLICT',
@@ -63,7 +74,7 @@ export function renderCountry(
   doc,
   country,
   now = Date.now(),
-  { onShowOnMap = () => {} } = {},
+  { onShowOnMap = () => {}, hours = 24 } = {},
 ) {
   const section = el(doc, 'section', 'sb-country');
   section.dataset.country = country.code;
@@ -72,8 +83,9 @@ export function renderCountry(
   const items = Array.isArray(country.items) ? country.items : [];
   const sky = Array.isArray(country.sky) ? country.sky : [];
   if (!items.length) {
+    const span = hours === 48 ? '2 days' : `${hours} h`;
     section.append(
-      el(doc, 'p', 'sb-empty', 'No major news reported in the last 24 h'),
+      el(doc, 'p', 'sb-empty', `No major news reported in the last ${span}`),
     );
   } else section.append(renderList(doc, items, now, onShowOnMap));
   if (sky.length) {
@@ -210,18 +222,50 @@ export function openStartupBriefing({
   header.append(brand, closeButton);
 
   const sub = el(doc, 'p', 'sb-sub', 'Latest that matters');
+  const filters = el(doc, 'div', 'sb-filters');
+  const scopeGroup = el(doc, 'div', 'sb-filter-group');
+  scopeGroup.setAttribute('role', 'group');
+  scopeGroup.setAttribute('aria-label', 'Region filter');
+  const timeGroup = el(doc, 'div', 'sb-filter-group');
+  timeGroup.setAttribute('role', 'group');
+  timeGroup.setAttribute('aria-label', 'Time window filter');
+
+  let activeScope = 'ALL';
+  let activeHours = 24;
+  let lastData = null;
+
+  const scopeButtons = BRIEFING_SCOPES.map((scope) => {
+    const btn = el(doc, 'button', 'sb-pill', scope.label);
+    btn.type = 'button';
+    btn.dataset.scope = scope.id;
+    btn.setAttribute('aria-pressed', String(scope.id === activeScope));
+    scopeGroup.append(btn);
+    return btn;
+  });
+  const timeButtons = BRIEFING_WINDOWS.map((winOpt) => {
+    const btn = el(doc, 'button', 'sb-pill', winOpt.label);
+    btn.type = 'button';
+    btn.dataset.hours = String(winOpt.hours);
+    btn.setAttribute('aria-pressed', String(winOpt.hours === activeHours));
+    timeGroup.append(btn);
+    return btn;
+  });
+  filters.append(scopeGroup, timeGroup);
+
   const body = el(doc, 'div', 'sb-body');
   body.setAttribute('aria-live', 'polite');
   body.append(el(doc, 'p', 'sb-status', 'Gathering the latest updates...'));
-  card.append(header, sub, body);
+  card.append(header, sub, filters, body);
   backdrop.append(card);
 
   let closed = false;
-  const controller = new AbortController();
+  let controller = null;
+  let timer = null;
   const close = () => {
     if (closed) return;
     closed = true;
-    controller.abort();
+    controller?.abort();
+    clearTimeout(timer);
     doc.removeEventListener('keydown', onKey, true);
     backdrop.remove();
     if (previousFocus && typeof previousFocus.focus === 'function')
@@ -259,7 +303,6 @@ export function openStartupBriefing({
   doc.body.append(backdrop);
   closeButton.focus();
 
-  const timer = setTimeout(() => controller.abort(), BRIEFING_TIMEOUT_MS);
   const showOnMap = (item) => {
     close();
     if (item.layer && typeof onEnableLayer === 'function') {
@@ -284,33 +327,65 @@ export function openStartupBriefing({
       }),
     );
   };
-  const loaded = (async () => {
+
+  const renderData = (data) => {
+    body.replaceChildren();
+    const allCountries = Array.isArray(data?.countries) ? data.countries : [];
+    const visible =
+      activeScope === 'ALL'
+        ? allCountries
+        : allCountries.filter((c) => c.code === activeScope);
+    if (!visible.length) {
+      body.append(
+        el(doc, 'p', 'sb-empty', 'No updates for this filter right now.'),
+      );
+      return;
+    }
+    const t = now();
+    const hours = data?.hours ?? activeHours;
+    for (const country of visible)
+      body.append(
+        renderCountry(doc, country, t, { onShowOnMap: showOnMap, hours }),
+      );
+    const failed = (data.sources ?? []).filter((s) => s.status === 'failed');
+    if (failed.length)
+      body.append(
+        el(
+          doc,
+          'p',
+          'sb-note',
+          `Some sources are unavailable right now (${failed.map((s) => s.name).join(', ')}).`,
+        ),
+      );
+  };
+
+  const loadForHours = async (hours) => {
+    controller?.abort();
+    clearTimeout(timer);
+    const currentController = new AbortController();
+    controller = currentController;
+    timer = setTimeout(() => currentController.abort(), BRIEFING_TIMEOUT_MS);
+    body.replaceChildren(
+      el(doc, 'p', 'sb-status', 'Gathering the latest updates...'),
+    );
     try {
-      const res = await fetchImpl(BRIEFING_ENDPOINT, {
-        signal: controller.signal,
+      const url =
+        hours === 24
+          ? BRIEFING_ENDPOINT
+          : `${BRIEFING_ENDPOINT}?hours=${encodeURIComponent(hours)}`;
+      const res = await fetchImpl(url, {
+        signal: currentController.signal,
         headers: { Accept: 'application/json' },
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      if (closed) return;
-      body.replaceChildren();
+      if (closed || controller !== currentController) return;
       const countries = Array.isArray(data?.countries) ? data.countries : [];
       if (!countries.length) throw new Error('empty response');
-      const t = now();
-      for (const country of countries)
-        body.append(renderCountry(doc, country, t, { onShowOnMap: showOnMap }));
-      const failed = (data.sources ?? []).filter((s) => s.status === 'failed');
-      if (failed.length)
-        body.append(
-          el(
-            doc,
-            'p',
-            'sb-note',
-            `Some sources are unavailable right now (${failed.map((s) => s.name).join(', ')}).`,
-          ),
-        );
+      lastData = data;
+      renderData(data);
     } catch {
-      if (closed) return;
+      if (closed || controller !== currentController) return;
       body.replaceChildren(
         el(
           doc,
@@ -320,9 +395,30 @@ export function openStartupBriefing({
         ),
       );
     } finally {
-      clearTimeout(timer);
+      if (controller === currentController) clearTimeout(timer);
     }
-  })();
+  };
+
+  for (const btn of scopeButtons) {
+    btn.addEventListener('click', () => {
+      activeScope = btn.dataset.scope;
+      for (const b of scopeButtons)
+        b.setAttribute('aria-pressed', String(b === btn));
+      if (lastData) renderData(lastData);
+    });
+  }
+  for (const btn of timeButtons) {
+    btn.addEventListener('click', () => {
+      const nextHours = Number(btn.dataset.hours) || 24;
+      if (nextHours === activeHours && lastData) return;
+      activeHours = nextHours;
+      for (const b of timeButtons)
+        b.setAttribute('aria-pressed', String(b === btn));
+      void loadForHours(activeHours);
+    });
+  }
+
+  const loaded = loadForHours(activeHours);
   return { close, element: backdrop, loaded };
 }
 

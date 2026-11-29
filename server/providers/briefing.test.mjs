@@ -341,7 +341,9 @@ test('conflict and fire items are filtered by the country border', () => {
   );
   assert.equal(fires.length, 1);
   assert.match(fires[0].title, /^1 significant new fire in Egypt/);
-  assert.equal(fires[0].layer, 'local-firms');
+  assert.equal(fires[0].layer, undefined);
+  assert.equal(fires[0].points.length, 1);
+  assert.equal(fires[0].points[0].lat, 30.04);
   assert.match(fires[0].url, /firms\.modaps\.eosdis\.nasa\.gov\/map/);
 });
 
@@ -375,7 +377,9 @@ test('itemsFromFires excludes routine plant flares and low-intensity background 
   assert.equal(items.length, 1);
   assert.match(items[0].title, /^1 significant new fire in Egypt — Gharbia/);
   assert.match(items[0].summary, /Excludes routine industrial\/oil-gas flares/);
-  assert.equal(items[0].layer, 'local-firms');
+  assert.equal(items[0].layer, undefined);
+  assert.equal(items[0].points.length, 1);
+  assert.equal(items[0].points[0].lat, 30.79);
   assert.equal(items[0].links.length, 2);
 });
 

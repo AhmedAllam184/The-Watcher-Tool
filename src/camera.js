@@ -125,11 +125,89 @@ export const FLY_TO_EVENT = 'watcher:fly-to';
  * @returns {Function} Teardown that removes the listener.
  */
 export function installFlyToListener(viewer, target = window) {
+  let pinSource = null;
+  let pinChip = null;
+
+  const clearPins = () => {
+    if (pinChip) {
+      pinChip.remove();
+      pinChip = null;
+    }
+    if (pinSource && !viewer.isDestroyed()) {
+      pinSource.entities.removeAll();
+      viewer.scene?.requestRender?.();
+    }
+  };
+
+  const showPins = (points) => {
+    if (viewer.isDestroyed()) return;
+    if (!pinSource) {
+      pinSource = new Cesium.CustomDataSource('briefing-pins');
+      viewer.dataSources.add(pinSource);
+    }
+    pinSource.entities.removeAll();
+    let count = 0;
+    for (const pt of points) {
+      if (!Number.isFinite(pt?.lat) || !Number.isFinite(pt?.lon)) continue;
+      count += 1;
+      pinSource.entities.add({
+        name: String(pt.label || 'Briefing fire'),
+        description: String(pt.detail || pt.label || ''),
+        position: Cesium.Cartesian3.fromDegrees(pt.lon, pt.lat),
+        point: {
+          pixelSize: 13,
+          color: Cesium.Color.fromCssColorString('#ff5500'),
+          outlineColor: Cesium.Color.WHITE,
+          outlineWidth: 2,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+        label: pt.label
+          ? {
+              text: String(pt.label),
+              font: '600 12px monospace',
+              fillColor: Cesium.Color.WHITE,
+              showBackground: true,
+              backgroundColor: Cesium.Color.fromCssColorString(
+                'rgba(8, 12, 20, 0.82)',
+              ),
+              pixelOffset: new Cesium.Cartesian2(0, -18),
+              disableDepthTestDistance: Number.POSITIVE_INFINITY,
+            }
+          : undefined,
+      });
+    }
+    if (count > 0 && typeof document !== 'undefined' && document.body) {
+      if (pinChip) pinChip.remove();
+      pinChip = document.createElement('div');
+      pinChip.id = 'briefing-pins-chip';
+      pinChip.className = 'sb-pins-chip';
+      const text = document.createElement('span');
+      text.textContent = `Showing ${count} selected fire${count === 1 ? '' : 's'}`;
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.className = 'sb-pins-clear';
+      clearBtn.textContent = 'Clear ×';
+      clearBtn.setAttribute('aria-label', 'Clear selected fire pins');
+      clearBtn.addEventListener('click', clearPins);
+      pinChip.append(text, clearBtn);
+      document.body.append(pinChip);
+    }
+    viewer.scene?.requestRender?.();
+  };
+
+  const onClearAllClick = (event) => {
+    if (event.target?.closest?.('#clear-selected-layers')) clearPins();
+  };
+  if (typeof document !== 'undefined')
+    document.addEventListener('click', onClearAllClick);
+
   const onFlyTo = (event) => {
-    const { lat, lon, height } = event.detail ?? {};
+    const { lat, lon, height, points } = event.detail ?? {};
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
     if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return;
     if (viewer.isDestroyed()) return;
+    if (Array.isArray(points) && points.length > 0) showPins(points);
+    else clearPins();
     viewer.camera.flyTo({
       destination: Cesium.Cartesian3.fromDegrees(
         lon,
@@ -145,5 +223,13 @@ export function installFlyToListener(viewer, target = window) {
     });
   };
   target.addEventListener(FLY_TO_EVENT, onFlyTo);
-  return () => target.removeEventListener(FLY_TO_EVENT, onFlyTo);
+  return () => {
+    target.removeEventListener(FLY_TO_EVENT, onFlyTo);
+    if (typeof document !== 'undefined')
+      document.removeEventListener('click', onClearAllClick);
+    clearPins();
+    if (pinSource && !viewer.isDestroyed())
+      viewer.dataSources.remove(pinSource, true);
+    pinSource = null;
+  };
 }

@@ -777,7 +777,29 @@ export function itemsFromFires(
     return { ...f, region };
   });
 
-  const lead = strongestFire(enriched);
+  const sorted = [...enriched].sort((a, b) => (b.frp ?? 0) - (a.frp ?? 0));
+  const points = sorted.slice(0, 60).map((f) => {
+    const frpStr =
+      Number.isFinite(f.frp) && f.frp > 0 ? `${f.frp.toFixed(1)} MW` : '';
+    const label = [f.region || country, frpStr].filter(Boolean).join(' · ');
+    const timeStr = f.acqDate
+      ? `${f.acqDate}${f.acqTime ? ` ${String(f.acqTime).padStart(4, '0')} UTC` : ''}`
+      : '';
+    return {
+      lat: f.lat,
+      lon: f.lon,
+      label,
+      detail: [
+        f.region ? `Area: ${f.region}` : null,
+        frpStr ? `Intensity: ${frpStr}` : null,
+        timeStr ? `Detected: ${timeStr}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+    };
+  });
+
+  const lead = sorted[0];
   const topAreas = topCounts(regions, 4);
   const headlineAreas = topAreas
     .slice(0, 2)
@@ -794,6 +816,21 @@ export function itemsFromFires(
   const newsUrl = googleNewsSearchUrl(
     [country, 'fire', topAreas[0]?.[0]].filter(Boolean).join(' '),
   );
+  const lats = points.map((p) => p.lat);
+  const lons = points.map((p) => p.lon);
+  const midLat = (Math.min(...lats) + Math.max(...lats)) / 2;
+  const midLon = (Math.min(...lons) + Math.max(...lons)) / 2;
+  const spanDeg = Math.max(
+    Math.max(...lats) - Math.min(...lats),
+    Math.max(...lons) - Math.min(...lons),
+  );
+  const fitHeight = Math.max(
+    180_000,
+    Math.min(
+      countryView?.height ?? 1_700_000,
+      Math.round(spanDeg * 180_000) + 250_000,
+    ),
+  );
   return [
     {
       category: 'fire',
@@ -807,11 +844,14 @@ export function itemsFromFires(
         { label: 'NASA FIRMS map', url: mapUrl },
         { label: 'Search fire news', url: newsUrl },
       ],
-      lat: countryView?.lat ?? lead.lat,
-      lon: countryView?.lon ?? lead.lon,
-      layer: 'local-firms',
-      flyHeight: countryView?.height ?? 1_700_000,
-      mapLabel: 'Show all fires on map',
+      lat: midLat,
+      lon: midLon,
+      flyHeight: fitHeight,
+      points,
+      mapLabel:
+        enriched.length === 1
+          ? 'Show this fire on map'
+          : `Show these ${enriched.length} fires on map`,
       weight: 6,
     },
   ];

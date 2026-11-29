@@ -305,7 +305,9 @@ export function openStartupBriefing({
 
   const showOnMap = (item) => {
     close();
-    if (item.layer && typeof onEnableLayer === 'function') {
+    const hasScopedPoints =
+      Array.isArray(item.points) && item.points.length > 0;
+    if (!hasScopedPoints && item.layer && typeof onEnableLayer === 'function') {
       try {
         Promise.resolve(onEnableLayer(item.layer)).catch(() => {});
       } catch {
@@ -322,7 +324,10 @@ export function openStartupBriefing({
           lat: item.lat,
           lon: item.lon,
           height,
-          ...(item.layer ? { layer: item.layer } : {}),
+          ...(item.layer && !hasScopedPoints ? { layer: item.layer } : {}),
+          ...(hasScopedPoints
+            ? { points: item.points, title: item.title }
+            : {}),
         },
       }),
     );

@@ -317,3 +317,38 @@ a.sb-title:focus-visible {
     height: 48px;
   }
 }
+.sb-pins-chip {
+  position: fixed;
+  top: 78px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 150;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border: 1px solid rgba(255, 110, 40, 0.7);
+  border-radius: 999px;
+  background: rgba(10, 14, 22, 0.88);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  backdrop-filter: blur(10px);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+}
+.sb-pins-clear {
+  padding: 2px 8px;
+  border: 1px solid rgba(255, 110, 40, 0.6);
+  border-radius: 999px;
+  background: rgba(255, 85, 0, 0.18);
+  color: #ffb84d;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.sb-pins-clear:hover,
+.sb-pins-clear:focus-visible {
+  background: #ff5500;
+  color: #000;
+  outline: none;
+}

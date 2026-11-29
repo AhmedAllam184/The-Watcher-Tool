@@ -12,9 +12,19 @@
  * resolve) reports "adsb.lol rate limited", which the global status chip
  * renders as LOAD FAILED while the map is still fully populated.
  *
+ * Backup feeds: when adsb.lol is cooling down or fails, the same readsb
+ * `/v2/mil` document is tried from each backup (default adsb.fi open data),
+ * each with its own cooldown. adsb.lol rate-limits shared cloud addresses
+ * (Render), so a backup keeps the military layer populated there.
+ *
+ * @param {{backups?: Array<{name: string, url: string}>}} [options]
  * @returns {import('vite').Plugin}
  */
-export function adsbLolProxy() {
+export function adsbLolProxy({ backups = DEFAULT_MILITARY_BACKUPS } = {}) {
+  /** Per-backup cooldowns, keyed by backup name (epoch ms). */
+  const _backupCooldown = new Map();
+  /** Provider that produced the cached body. */
+  let _cacheSource = 'adsb.lol';
   /** @type {string|null} Cached upstream JSON body. */
   let _cache = null;
   /** @type {number} Epoch-ms when the cache was populated. */
@@ -55,7 +65,7 @@ export function adsbLolProxy() {
     res.writeHead(status, {
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
-      'X-Feed-Source': 'adsb.lol',
+      'X-Feed-Source': _cacheSource,
       'X-Feed-Cache': cacheStatus,
       ...(['HIT', 'STALE'].includes(cacheStatus)
         ? {
@@ -65,6 +75,40 @@ export function adsbLolProxy() {
       ...extra,
     });
     res.end(body);
+  }
+
+  /**
+   * Try each backup not cooling down; on success cache and serve it.
+   * @returns {Promise<boolean>} true when a backup answered the request.
+   */
+  async function serveFromBackup(res) {
+    for (const backup of backups) {
+      if (Date.now() < (_backupCooldown.get(backup.name) || 0)) continue;
+      try {
+        const upstream = await fetch(backup.url, {
+          headers: { 'User-Agent': 'the-watcher-military-backup/1.0' },
+        });
+        if (!upstream.ok) {
+          upstream.body?.cancel().catch(() => {});
+          _backupCooldown.set(
+            backup.name,
+            Date.now() + cooldownFor(upstream, Date.now()),
+          );
+          console.warn(`[military backup ${backup.name}] upstream ${upstream.status}`);
+          continue;
+        }
+        const body = await upstream.text();
+        _cache = body;
+        _cacheAt = Date.now();
+        _cacheSource = backup.name;
+        serve(res, 200, body, 'MISS');
+        return true;
+      } catch (error) {
+        _backupCooldown.set(backup.name, Date.now() + SERVER_ERROR_COOLDOWN_MS);
+        console.warn(`[military backup ${backup.name}]`, error?.message || error);
+      }
+    }
+    return false;
   }
 
   const installMiddleware = (server) => {
@@ -79,6 +123,7 @@ export function adsbLolProxy() {
           return;
         }
         if (now < _cooldownUntil) {
+          if (await serveFromBackup(res)) return;
           const retryAfter = String(
             Math.ceil((_cooldownUntil - Date.now()) / 1000),
           );
@@ -105,6 +150,7 @@ export function adsbLolProxy() {
           const body = await upstream.text();
           _cache = body;
           _cacheAt = Date.now();
+          _cacheSource = 'adsb.lol';
           _cooldownUntil = 0;
           _cooldownStatus = 0;
           serve(res, 200, body, 'MISS');
@@ -117,6 +163,10 @@ export function adsbLolProxy() {
           console.warn(
             `[adsb.lol Proxy] upstream ${upstream.status}; cooling down ${Math.round((_cooldownUntil - Date.now()) / 1000)} s${_cache ? ', serving stale' : ''}`,
           );
+          if (await serveFromBackup(res)) {
+            upstream.body?.cancel().catch(() => {});
+            return;
+          }
           if (_cache) {
             // Do not wait for a failing response body before serving usable data.
             upstream.body?.cancel().catch(() => {});
@@ -145,6 +195,7 @@ export function adsbLolProxy() {
         );
       } catch (e) {
         console.error('[adsb.lol Proxy]', e.message);
+        if (!res.headersSent && (await serveFromBackup(res))) return;
         if (_cache) {
           serve(res, 200, _cache, 'STALE');
           return;
@@ -160,3 +211,8 @@ export function adsbLolProxy() {
     configurePreviewServer: installMiddleware,
   };
 }
+
+/** Open readsb-compatible military feeds tried when adsb.lol is unavailable. */
+export const DEFAULT_MILITARY_BACKUPS = Object.freeze([
+  Object.freeze({ name: 'adsb.fi', url: 'https://opendata.adsb.fi/api/v2/mil' }),
+]);

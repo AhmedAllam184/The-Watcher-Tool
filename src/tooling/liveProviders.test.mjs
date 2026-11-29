@@ -202,7 +202,7 @@ test('military aircraft route preserves fresh cache and stale response after ups
     if (++calls > 1) throw Error('offline');
     return Response.json({ ac: [{ hex: 'abc123' }] });
   });
-  const request = install(providers.adsbLolProxy());
+  const request = install(providers.adsbLolProxy({ backups: [] }));
   const first = await request('/api/military');
   assert.equal((await request('/api/military')).body, first.body);
   assert.equal(calls, 1);
@@ -312,7 +312,7 @@ test('military aircraft route serves stale cache on an upstream 429 and cools do
       headers: { 'Retry-After': '20' },
     });
   });
-  const request = install(providers.adsbLolProxy());
+  const request = install(providers.adsbLolProxy({ backups: [] }));
   const first = await request('/api/military');
   assert.equal(first.statusCode, 200);
   now += 13_000;
@@ -344,7 +344,7 @@ test('military aircraft route relays an upstream 429 when nothing is cached', as
     calls += 1;
     return new Response('{"error":"rate limited"}', { status: 429 });
   });
-  const request = install(providers.adsbLolProxy());
+  const request = install(providers.adsbLolProxy({ backups: [] }));
   const limited = await request('/api/military');
   assert.equal(limited.statusCode, 429);
   assert.ok(limited.headers['retry-after']);
@@ -382,7 +382,7 @@ test('military fallback cancels a stalled 5xx body and starts cooldown at receip
       },
     );
   });
-  const request = install(providers.adsbLolProxy());
+  const request = install(providers.adsbLolProxy({ backups: [] }));
   await request('/api/military');
   now += 1000;
   const hit = await request('/api/military');
@@ -417,7 +417,7 @@ test('military cooldown bounds untrusted Retry-After and defaults server errors'
           headers: { 'Retry-After': raw },
         }),
     );
-    const result = await install(providers.adsbLolProxy())('/api/military');
+    const result = await install(providers.adsbLolProxy({ backups: [] }))('/api/military');
     assert.equal(Number(result.headers['retry-after']), seconds);
   }
 });
@@ -448,4 +448,33 @@ test('track backfill proxy returns 502 on an oversized upstream body and caches 
   const res2 = await tracks('/api/flights/track', '?icao24=def456');
   assert.equal(res2.statusCode, 502);
   assert.equal(callCount, 1);
+});
+
+test('military route falls back to a backup feed when adsb.lol is rate limited', async (t) => {
+  let now = Date.now();
+  const urls = [];
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(console, 'warn', () => {});
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    urls.push(String(url));
+    if (String(url).includes('adsb.lol'))
+      return new Response('Too many requests', { status: 429 });
+    return Response.json({ ac: [{ hex: 'fi0001' }] });
+  });
+  const request = install(
+    providers.adsbLolProxy({
+      backups: [{ name: 'backup-feed', url: 'https://backup.example/v2/mil' }],
+    }),
+  );
+  const first = await request('/api/military');
+  assert.equal(first.statusCode, 200);
+  assert.equal(JSON.parse(first.body).ac[0].hex, 'fi0001');
+  assert.equal(first.headers['x-feed-source'], 'backup-feed');
+  assert.deepEqual(urls, ['https://api.adsb.lol/v2/mil', 'https://backup.example/v2/mil']);
+  // Inside adsb.lol's cooldown the backup is used directly, adsb.lol is not hit.
+  now += 13_000;
+  const cooling = await request('/api/military');
+  assert.equal(cooling.statusCode, 200);
+  assert.equal(urls.filter((u) => u.includes('adsb.lol')).length, 1);
+  assert.equal(urls.at(-1), 'https://backup.example/v2/mil');
 });

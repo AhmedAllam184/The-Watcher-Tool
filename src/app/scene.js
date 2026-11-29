@@ -16,6 +16,7 @@ import {
   governorRequestRender,
 } from '../renderGovernor.js';
 import { describeError } from './errors.js';
+import { installPickThroughPhotoreal } from './pickThroughPhotoreal.js';
 
 /** Construct the application globe using the caller's local configuration. */
 export async function createApplicationScene({
@@ -62,6 +63,8 @@ export async function createApplicationScene({
     if (!viewer.isDestroyed()) viewer.destroy();
   });
   defer(installTrackpadPinchZoom(viewer));
+  // Taps on pins, flights and ships drawn over Google 3D must not hit the tiles.
+  defer(installPickThroughPhotoreal(viewer.scene, Cesium));
   registerDataCredits(viewer, credits);
   configureCreditKeyboardAccess(document);
   // Google 3D is loaded now only when the visitor's remembered stack is 3D.

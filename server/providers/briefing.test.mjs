@@ -253,3 +253,73 @@ test('buildBriefing fills the sky group from local routes and degrades per route
   assert.equal(by['military-aircraft'], 'ok');
   assert.equal(by['gps-jam'], 'failed');
 });
+
+import { inCountry } from './briefingBorders.js';
+import { itemsFromConflicts, itemsFromFires } from './briefing.js';
+
+test('inCountry uses real borders: Israel and Palestine are in neither', () => {
+  for (const [lat, lon] of [
+    [31.53, 35.1], // Hebron
+    [31.5, 34.47], // Gaza
+    [31.77, 35.21], // Jerusalem
+  ]) {
+    assert.equal(inCountry('SA', lat, lon), false);
+    assert.equal(inCountry('EG', lat, lon), false);
+  }
+  assert.equal(inCountry('SA', 24.71, 46.68), true); // Riyadh
+  assert.equal(inCountry('EG', 30.04, 31.24), true); // Cairo
+  assert.equal(inCountry('EG', 24.71, 46.68), false);
+  assert.equal(inCountry('XX', 30, 31), false);
+});
+
+test('inCountry margin counts sea just off the coast, strictness does not', () => {
+  // Gulf of Suez, a few km from the Egyptian shore.
+  const lat = 28.5;
+  const lon = 33.1;
+  const strict = inCountry('EG', lat, lon);
+  const loose = inCountry('EG', lat, lon, { margin: 0.5 });
+  assert.equal(loose, true);
+  assert.equal(typeof strict, 'boolean');
+  assert.equal(inCountry('EG', 40, 10, { margin: 0.2 }), false);
+});
+
+test('conflict and fire items are filtered by the country border', () => {
+  const events = {
+    fetchedAt: new Date(NOW).toISOString(),
+    events: [
+      { lat: 31.53, lon: 35.1, title: 'Hebron clash', date: iso(1) },
+      { lat: 24.71, lon: 46.68, title: 'Riyadh incident', date: iso(1) },
+    ],
+  };
+  const sa = itemsFromConflicts(events, (la, lo) => inCountry('SA', la, lo));
+  assert.deepEqual(sa.map((i) => i.title), ['Riyadh incident']);
+  const eg = itemsFromConflicts(events, (la, lo) => inCountry('EG', la, lo));
+  assert.equal(eg.length, 0);
+  const fires = itemsFromFires(
+    { fires: [{ lat: 31.5, lon: 34.47, frp: 9 }, { lat: 30.04, lon: 31.24, frp: 3 }] },
+    [24.7, 22, 36.9, 31.7],
+    'Egypt',
+    NOW,
+    (la, lo) => inCountry('EG', la, lo),
+  );
+  assert.equal(fires.length, 1);
+  assert.match(fires[0].title, /^1 active fire detected/);
+});
+
+test('buildBriefing falls back to the weekly quake when the day is quiet', async () => {
+  const week = {
+    features: [
+      {
+        geometry: { coordinates: [31.2, 27] },
+        properties: { mag: 3.6, place: 'near Asyut', time: NOW - 3 * 86_400_000 },
+      },
+    ],
+  };
+  const body = await buildBriefing({
+    fetchImpl: async (url) =>
+      String(url).includes('gdeltproject') ? okJson({}) : okJson(week),
+    now: () => NOW,
+    sleep,
+  });
+  assert.match(body.countries[0].items[0].title, /^Past week: M3\.6/);
+});

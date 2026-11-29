@@ -112,3 +112,38 @@ export function flyToHomeView(viewer, options = {}) {
     heightM: START_VIEW.heightM,
   };
 }
+
+/** Name of the window event that asks the map to fly to a point. */
+export const FLY_TO_EVENT = 'watcher:fly-to';
+
+/**
+ * Listen for `watcher:fly-to` ({lat, lon, height?}, height in metres, default
+ * 100 km) and fly the camera there, north-up and straight down. The startup
+ * briefing uses it for "Show on map". Invalid points are ignored.
+ * @param {Cesium.Viewer} viewer
+ * @param {EventTarget} [target]
+ * @returns {Function} Teardown that removes the listener.
+ */
+export function installFlyToListener(viewer, target = window) {
+  const onFlyTo = (event) => {
+    const { lat, lon, height } = event.detail ?? {};
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return;
+    if (viewer.isDestroyed()) return;
+    viewer.camera.flyTo({
+      destination: Cesium.Cartesian3.fromDegrees(
+        lon,
+        lat,
+        Number.isFinite(height) && height > 0 ? height : 100_000,
+      ),
+      orientation: {
+        heading: Cesium.Math.toRadians(0),
+        pitch: Cesium.Math.toRadians(-90),
+        roll: 0,
+      },
+      duration: 2.5,
+    });
+  };
+  target.addEventListener(FLY_TO_EVENT, onFlyTo);
+  return () => target.removeEventListener(FLY_TO_EVENT, onFlyTo);
+}

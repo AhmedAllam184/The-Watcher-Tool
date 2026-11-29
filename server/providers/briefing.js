@@ -1,5 +1,6 @@
 import * as satellite from 'satellite.js';
 import { WATCHER_USER_AGENT } from './common/userAgent.js';
+import { SKY_MARGIN_DEG, inCountry } from './briefingBorders.js';
 
 /**
  * "Latest that matters" startup briefing for Egypt and Saudi Arabia, served at
@@ -22,6 +23,8 @@ export const BRIEFING_TTL_MS = 10 * 60_000;
 export const SOURCE_TIMEOUT_MS = 6_000;
 export const MAX_ITEMS_PER_COUNTRY = 8;
 export const MAX_SKY_ITEMS = 6;
+export const GDELT_DEADLINE_MS = 8_000;
+const WEEK_MS = 7 * 24 * 3_600_000;
 const WINDOW_MS = 24 * 3_600_000;
 const GDELT_GAP_MS = 5_300;
 const GDELT_DOC_URL = 'https://api.gdeltproject.org/api/v2/doc/doc';
@@ -118,11 +121,11 @@ export function dedupeItems(items) {
  */
 export function mergeItems(
   lists,
-  { now = Date.now(), max = MAX_ITEMS_PER_COUNTRY } = {},
+  { now = Date.now(), max = MAX_ITEMS_PER_COUNTRY, windowMs = WINDOW_MS } = {},
 ) {
   const fresh = lists
     .flat()
-    .filter((item) => item && toMs(item.time) >= now - WINDOW_MS);
+    .filter((item) => item && toMs(item.time) >= now - windowMs);
   return dedupeItems(
     fresh
       .map((item) => ({ item, score: scoreItem(item, now) }))
@@ -166,14 +169,16 @@ export function inBox(lat, lon, [west, south, east, north]) {
   return lat >= south && lat <= north && lon >= west && lon <= east;
 }
 
-export function itemsFromUsgs(json, bbox) {
+const always = () => true;
+
+export function itemsFromUsgs(json, bbox, within = always) {
   const features = Array.isArray(json?.features) ? json.features : [];
   const items = [];
   for (const f of features) {
     const [lon, lat] = f?.geometry?.coordinates ?? [];
     const p = f?.properties ?? {};
     if (!Number.isFinite(lat) || !Number.isFinite(lon) || !p.time) continue;
-    if (!inBox(lat, lon, bbox) || !(p.mag >= 3)) continue;
+    if (!inBox(lat, lon, bbox) || !(p.mag >= 3) || !within(lat, lon)) continue;
     items.push({
       category: 'quake',
       title: `M${Number(p.mag).toFixed(1)} earthquake${p.place ? ` - ${p.place}` : ''}`,
@@ -188,11 +193,12 @@ export function itemsFromUsgs(json, bbox) {
   return items;
 }
 
-export function itemsFromConflicts(json) {
+export function itemsFromConflicts(json, within = always) {
   const events = Array.isArray(json?.events) ? json.events : [];
   const items = [];
   for (const e of events) {
     if (!Number.isFinite(e?.lat) || !Number.isFinite(e?.lon)) continue;
+    if (!within(e.lat, e.lon)) continue;
     const ms = Date.parse(e.date) || Date.parse(json.fetchedAt) || 0;
     if (!ms) continue;
     const fat = Number(e.fatalities) || 0;
@@ -222,14 +228,15 @@ const EMERGENCY_SQUAWK = Object.freeze({
  * box. Unusual: emergency squawk, no callsign, or an oddly low/high altitude.
  * Plain military traffic is summarised in one item plus up to two samples.
  */
-export function itemsFromAircraft(json, bbox, country, nowMs) {
+export function itemsFromAircraft(json, bbox, country, nowMs, within = always) {
   const ac = Array.isArray(json?.ac) ? json.ac : [];
   const time = new Date(nowMs).toISOString();
   const inside = ac.filter(
     (a) =>
       Number.isFinite(a?.lat) &&
       Number.isFinite(a?.lon) &&
-      inBox(a.lat, a.lon, bbox),
+      inBox(a.lat, a.lon, bbox) &&
+      within(a.lat, a.lon),
   );
   const items = [];
   const label = (a) =>
@@ -277,7 +284,7 @@ export function itemsFromAircraft(json, bbox, country, nowMs) {
 }
 
 /** Medium or high GPS-interference cells inside the box, worst first. */
-export function itemsFromGpsJam(json, bbox, country, nowMs) {
+export function itemsFromGpsJam(json, bbox, country, nowMs, within = always) {
   const cells = Array.isArray(json?.cells) ? json.cells : [];
   return cells
     .filter(
@@ -285,7 +292,8 @@ export function itemsFromGpsJam(json, bbox, country, nowMs) {
         (c.level === 'high' || c.level === 'medium') &&
         Number.isFinite(c.lat) &&
         Number.isFinite(c.lon) &&
-        inBox(c.lat + 0.5, c.lon + 0.5, bbox),
+        inBox(c.lat + 0.5, c.lon + 0.5, bbox) &&
+        within(c.lat + 0.5, c.lon + 0.5),
     )
     .sort((a, b) => b.ratio - a.ratio)
     .slice(0, 2)
@@ -305,7 +313,15 @@ export function itemsFromGpsJam(json, bbox, country, nowMs) {
  * Satellites from a TLE text group whose sub-satellite point is inside the
  * box right now. One summary item (count, up to 3 names).
  */
-export function itemsFromSatellites(tleText, bbox, country, nowMs, label) {
+export function itemsFromSatellites(
+  tleText,
+  bbox,
+  country,
+  nowMs,
+  label,
+  within = always,
+  maxSats = 800,
+) {
   const lines = String(tleText ?? '')
     .split(/\r?\n/)
     .map((l) => l.trimEnd())
@@ -313,7 +329,7 @@ export function itemsFromSatellites(tleText, bbox, country, nowMs, label) {
   const date = new Date(nowMs);
   const gmst = satellite.gstime(date);
   const over = [];
-  for (let i = 0; i + 2 < lines.length && i < 3 * 800; i += 3) {
+  for (let i = 0; i + 2 < lines.length && i < 3 * maxSats; i += 3) {
     try {
       const rec = satellite.twoline2satrec(lines[i + 1], lines[i + 2]);
       const pv = satellite.propagate(rec, date);
@@ -321,7 +337,8 @@ export function itemsFromSatellites(tleText, bbox, country, nowMs, label) {
       const geo = satellite.eciToGeodetic(pv.position, gmst);
       const lat = satellite.degreesLat(geo.latitude);
       const lon = satellite.degreesLong(geo.longitude);
-      if (inBox(lat, lon, bbox)) over.push({ name: lines[i].trim(), lat, lon });
+      if (inBox(lat, lon, bbox) && within(lat, lon))
+        over.push({ name: lines[i].trim(), lat, lon });
     } catch {
       /* one bad element set is skipped */
     }
@@ -330,7 +347,7 @@ export function itemsFromSatellites(tleText, bbox, country, nowMs, label) {
   return [
     {
       category: 'space',
-      title: `${over.length} ${label} satellite${over.length === 1 ? '' : 's'} passing over ${country} now`,
+      title: `${over.length} ${label} satellite${over.length === 1 ? '' : 's'} over ${country} right now`,
       summary: over
         .slice(0, 3)
         .map((s) => s.name)
@@ -353,18 +370,59 @@ async function getJson(fetchImpl, url, init = {}) {
   return JSON.parse(await res.text());
 }
 
+/** One summary item for active fires (FIRMS) inside a country, or none. */
+export function itemsFromFires(json, bbox, country, nowMs, within = always) {
+  const fires = (Array.isArray(json?.fires) ? json.fires : []).filter(
+    (f) =>
+      Number.isFinite(f?.lat) &&
+      Number.isFinite(f?.lon) &&
+      inBox(f.lat, f.lon, bbox) &&
+      within(f.lat, f.lon),
+  );
+  if (!fires.length) return [];
+  const lead = fires.reduce((a, f) => ((f.frp ?? 0) > (a.frp ?? 0) ? f : a));
+  return [
+    {
+      category: 'fire',
+      title: `${fires.length} active fire${fires.length === 1 ? '' : 's'} detected in ${country}`,
+      summary: 'Satellite heat detections in the last 24 h (largest shown)',
+      time: new Date(nowMs).toISOString(),
+      source: 'NASA FIRMS',
+      lat: lead.lat,
+      lon: lead.lon,
+    },
+  ];
+}
+
 export const newState = () => ({
   gdelt: new Map(),
   usgs: null,
   conflicts: new Map(),
   sky: new Map(),
   skyItems: new Map(),
+  fires: new Map(),
   lastGdeltAt: 0,
 });
 
+/** Settles with `promise`, or with `fallback` once `ms` has passed. */
+function withDeadline(promise, ms, fallback) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+const strictIn = (code) => (lat, lon) => inCountry(code, lat, lon);
+const skyIn = (code) => (lat, lon) =>
+  inCountry(code, lat, lon, { margin: SKY_MARGIN_DEG });
+
 /**
  * Build the briefing. `state` keeps last-good values between calls so a failed
- * source reuses its previous result. `conflictFetch(country)` is optional.
+ * source reuses its previous result. Sources run side by side; the slow GDELT
+ * pair is cut off after GDELT_DEADLINE_MS and whatever finished is returned.
  */
 export async function buildBriefing({
   fetchImpl = fetch,
@@ -373,66 +431,81 @@ export async function buildBriefing({
   localGet = null,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
 } = {}) {
-  const sources = [];
-
   // GDELT DOC allows about one request per 5 s: run the countries in order.
   const gdeltStatus = [];
-  for (const c of COUNTRIES) {
-    const wait = state.lastGdeltAt + GDELT_GAP_MS - now();
-    if (state.lastGdeltAt && wait > 0) await sleep(wait);
-    state.lastGdeltAt = now();
-    const url = `${GDELT_DOC_URL}?${new URLSearchParams({
-      query: c.query,
-      mode: 'artlist',
-      format: 'json',
-      timespan: '24h',
-      maxrecords: '40',
-      sort: 'datedesc',
-    })}`;
-    try {
-      state.gdelt.set(c.code, itemsFromGdeltDoc(await getJson(fetchImpl, url)));
-      gdeltStatus.push('ok');
-    } catch {
-      gdeltStatus.push(state.gdelt.has(c.code) ? 'stale' : 'failed');
-    }
-  }
-  sources.push({
-    name: 'gdelt-news',
-    status: gdeltStatus.every((s) => s === 'ok')
-      ? 'ok'
-      : gdeltStatus.every((s) => s === 'failed')
-        ? 'failed'
-        : gdeltStatus.includes('ok')
-          ? 'partial'
-          : 'stale',
-  });
-
-  try {
-    state.usgs = await getJson(fetchImpl, USGS_URL);
-    sources.push({ name: 'usgs-earthquakes', status: 'ok' });
-  } catch {
-    sources.push({
-      name: 'usgs-earthquakes',
-      status: state.usgs ? 'stale' : 'failed',
-    });
-  }
-
-  if (localGet) {
-    let okCount = 0;
+  const gdeltTask = async () => {
     for (const c of COUNTRIES) {
+      const wait = state.lastGdeltAt + GDELT_GAP_MS - now();
+      if (state.lastGdeltAt && wait > 0) await sleep(wait);
+      state.lastGdeltAt = now();
+      const url = `${GDELT_DOC_URL}?${new URLSearchParams({
+        query: c.query,
+        mode: 'artlist',
+        format: 'json',
+        timespan: '24h',
+        maxrecords: '40',
+        sort: 'datedesc',
+      })}`;
       try {
-        state.conflicts.set(
+        state.gdelt.set(
           c.code,
-          itemsFromConflicts(
-            await localGet(`/api/conflicts?days=1&bbox=${c.bbox.join(',')}`),
-          ),
+          itemsFromGdeltDoc(await getJson(fetchImpl, url)),
         );
-        okCount += 1;
+        gdeltStatus.push('ok');
       } catch {
-        /* last good kept */
+        gdeltStatus.push(state.gdelt.has(c.code) ? 'stale' : 'failed');
       }
     }
-    sources.push({
+  };
+  const gdeltSource = async () => {
+    await withDeadline(gdeltTask(), GDELT_DEADLINE_MS, null);
+    // Countries that did not answer in time count as failed or stale.
+    const done = [...gdeltStatus];
+    for (const c of COUNTRIES.slice(done.length))
+      done.push(state.gdelt.has(c.code) ? 'stale' : 'failed');
+    return {
+      name: 'gdelt-news',
+      status: done.every((st) => st === 'ok')
+        ? 'ok'
+        : done.every((st) => st === 'failed')
+          ? 'failed'
+          : done.includes('ok')
+            ? 'partial'
+            : 'stale',
+    };
+  };
+
+  const usgsSource = async () => {
+    try {
+      state.usgs = await getJson(fetchImpl, USGS_URL);
+      return { name: 'usgs-earthquakes', status: 'ok' };
+    } catch {
+      return {
+        name: 'usgs-earthquakes',
+        status: state.usgs ? 'stale' : 'failed',
+      };
+    }
+  };
+
+  const conflictSource = async () => {
+    const results = await Promise.all(
+      COUNTRIES.map(async (c) => {
+        try {
+          state.conflicts.set(
+            c.code,
+            itemsFromConflicts(
+              await localGet(`/api/conflicts?days=1&bbox=${c.bbox.join(',')}`),
+              strictIn(c.code),
+            ),
+          );
+          return true;
+        } catch {
+          return false; // last good kept
+        }
+      }),
+    );
+    const okCount = results.filter(Boolean).length;
+    return {
       name: 'conflict-events',
       status:
         okCount === COUNTRIES.length
@@ -442,63 +515,108 @@ export async function buildBriefing({
             : state.conflicts.size
               ? 'stale'
               : 'failed',
-    });
-  }
+    };
+  };
 
-  const skyStatus = [];
-  if (localGet) {
+  const skySources = async () => {
+    const statuses = [];
     const t0 = now();
     const read = async (name, path, text) => {
       try {
         const body = await localGet(path, { text });
-        skyStatus.push({ name, status: 'ok' });
+        statuses.push({ name, status: 'ok' });
+        if (body) state.sky.set(name, body);
         return body;
       } catch {
-        skyStatus.push({
+        statuses.push({
           name,
           status: state.sky.has(name) ? 'stale' : 'failed',
         });
         return state.sky.get(name) ?? null;
       }
     };
-    const [mil, gps, tle] = await Promise.all([
+    const [mil, gps, tle, stations, starlink] = await Promise.all([
       read('military-aircraft', '/api/military', false),
       read('gps-jam', '/api/gps-jam?window=6', false),
       read('military-satellites', '/api/celestrak/military', true),
+      read('space-stations', '/api/celestrak/stations', true),
+      read('starlink-satellites', '/api/celestrak/starlink', true),
     ]);
-    if (mil) state.sky.set('military-aircraft', mil);
-    if (gps) state.sky.set('gps-jam', gps);
-    if (tle) state.sky.set('military-satellites', tle);
-    for (const c of COUNTRIES)
+    for (const c of COUNTRIES) {
+      const within = skyIn(c.code);
+      const sats = (text, label, max) =>
+        text
+          ? itemsFromSatellites(text, c.bbox, c.name, t0, label, within, max)
+          : [];
       state.skyItems.set(c.code, [
-        ...(mil ? itemsFromAircraft(mil, c.bbox, c.name, t0) : []),
-        ...(gps ? itemsFromGpsJam(gps, c.bbox, c.name, t0) : []),
-        ...(tle
-          ? itemsFromSatellites(tle, c.bbox, c.name, t0, 'military')
-          : []),
+        ...(mil ? itemsFromAircraft(mil, c.bbox, c.name, t0, within) : []),
+        ...(gps ? itemsFromGpsJam(gps, c.bbox, c.name, t0, within) : []),
+        ...sats(tle, 'military'),
+        ...sats(stations, 'space station'),
+        ...sats(starlink, 'Starlink', 12_000),
       ]);
-    sources.push(...skyStatus);
-  }
+    }
+    return statuses;
+  };
+
+  // FIRMS needs a key: without one the route answers 503 and is left out.
+  const firesSource = async () => {
+    try {
+      const body = await localGet('/api/firms');
+      const t0 = now();
+      for (const c of COUNTRIES)
+        state.fires.set(
+          c.code,
+          itemsFromFires(body, c.bbox, c.name, t0, strictIn(c.code)),
+        );
+      return { name: 'nasa-firms', status: 'ok' };
+    } catch {
+      return state.fires.size ? { name: 'nasa-firms', status: 'stale' } : null;
+    }
+  };
+
+  const [gdelt, usgs, conflicts, sky, fires] = await Promise.all([
+    gdeltSource(),
+    usgsSource(),
+    localGet ? conflictSource() : null,
+    localGet ? skySources() : [],
+    localGet ? firesSource() : null,
+  ]);
+  const sources = [gdelt, usgs, ...(conflicts ? [conflicts] : []), ...sky];
+  if (fires) sources.push(fires);
 
   const t = now();
   return {
     generatedAt: new Date(t).toISOString(),
-    countries: COUNTRIES.map((c) => ({
-      code: c.code,
-      name: c.name,
-      items: mergeItems(
+    countries: COUNTRIES.map((c) => {
+      const quakes = state.usgs
+        ? itemsFromUsgs(state.usgs, c.bbox, strictIn(c.code))
+        : [];
+      let items = mergeItems(
         [
           state.gdelt.get(c.code) ?? [],
-          state.usgs ? itemsFromUsgs(state.usgs, c.bbox) : [],
+          quakes,
           state.conflicts.get(c.code) ?? [],
+          state.fires.get(c.code) ?? [],
         ],
         { now: t },
-      ),
-      sky: mergeItems([state.skyItems.get(c.code) ?? []], {
-        now: t,
-        max: MAX_SKY_ITEMS,
-      }),
-    })),
+      );
+      if (!items.length)
+        items = mergeItems([quakes], {
+          now: t,
+          max: 2,
+          windowMs: WEEK_MS,
+        }).map((item) => ({ ...item, title: `Past week: ${item.title}` }));
+      return {
+        code: c.code,
+        name: c.name,
+        items,
+        sky: mergeItems([state.skyItems.get(c.code) ?? []], {
+          now: t,
+          max: MAX_SKY_ITEMS,
+        }),
+      };
+    }),
     sources,
   };
 }

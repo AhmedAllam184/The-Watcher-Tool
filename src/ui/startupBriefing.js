@@ -48,8 +48,23 @@ function el(doc, tag, className, text) {
   return node;
 }
 
-/** Render one country section into a new element. */
-export function renderCountry(doc, country, now = Date.now()) {
+/** Window event the map listens for (see installFlyToListener in camera.js). */
+export const FLY_TO_EVENT = 'watcher:fly-to';
+export const FLY_TO_HEIGHT_M = 100_000;
+
+const hasPoint = (item) =>
+  Number.isFinite(item?.lat) && Number.isFinite(item?.lon);
+
+/**
+ * Render one country section into a new element. `onShowOnMap(item)` runs when
+ * a "Show on map" button is pressed.
+ */
+export function renderCountry(
+  doc,
+  country,
+  now = Date.now(),
+  { onShowOnMap = () => {} } = {},
+) {
   const section = el(doc, 'section', 'sb-country');
   section.dataset.country = country.code;
   const heading = el(doc, 'h3', 'sb-country-name', country.name);
@@ -57,50 +72,80 @@ export function renderCountry(doc, country, now = Date.now()) {
   const items = Array.isArray(country.items) ? country.items : [];
   const sky = Array.isArray(country.sky) ? country.sky : [];
   if (!items.length) {
-    section.append(el(doc, 'p', 'sb-empty', 'Nothing major in the last 24 h'));
-  } else section.append(renderList(doc, items, now));
+    section.append(
+      el(doc, 'p', 'sb-empty', 'No major news reported in the last 24 h'),
+    );
+  } else section.append(renderList(doc, items, now, onShowOnMap));
   if (sky.length) {
     section.append(el(doc, 'h4', 'sb-group-name', 'Sky & space'));
-    section.append(renderList(doc, sky, now));
+    section.append(renderList(doc, sky, now, onShowOnMap));
   }
   return section;
 }
 
-function renderList(doc, items, now) {
-  const list = el(doc, 'ul', 'sb-list');
-  for (const item of items) {
-    const li = el(doc, 'li', 'sb-item');
-    const meta = el(doc, 'div', 'sb-meta');
-    const chip = el(
+function renderItem(doc, item, now, onShowOnMap, id) {
+  const li = el(doc, 'li', 'sb-item');
+  const toggle = el(doc, 'button', 'sb-toggle');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.setAttribute('aria-controls', id);
+  const meta = el(doc, 'div', 'sb-meta');
+  meta.append(
+    el(
       doc,
       'span',
       `sb-chip sb-chip-${CATEGORY_LABEL[item.category] ? item.category : 'news'}`,
       categoryLabel(item.category),
+    ),
+  );
+  const when = relativeTime(item.time, now);
+  const stamp = [when, item.source].filter(Boolean).join(' · ');
+  meta.append(el(doc, 'span', 'sb-time', stamp));
+  const title = String(item.title ?? '');
+  toggle.append(meta, el(doc, 'span', 'sb-title', title));
+
+  const detail = el(doc, 'div', 'sb-detail');
+  detail.id = id;
+  detail.hidden = true;
+  detail.append(el(doc, 'p', 'sb-detail-title', title));
+  if (item.summary)
+    detail.append(el(doc, 'p', 'sb-summary', String(item.summary)));
+  detail.append(el(doc, 'p', 'sb-detail-meta', stamp));
+  const actions = el(doc, 'div', 'sb-actions');
+  const href = safeUrl(item.url);
+  if (href) {
+    const link = el(doc, 'a', 'sb-action', 'Open source');
+    link.href = href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    actions.append(link);
+  }
+  if (hasPoint(item)) {
+    const show = el(doc, 'button', 'sb-action', 'Show on map');
+    show.type = 'button';
+    show.addEventListener('click', () => onShowOnMap(item));
+    actions.append(show);
+  }
+  if (actions.children.length) detail.append(actions);
+
+  toggle.addEventListener('click', () => {
+    const open = toggle.getAttribute('aria-expanded') !== 'true';
+    toggle.setAttribute('aria-expanded', String(open));
+    detail.hidden = !open;
+  });
+  li.append(toggle, detail);
+  return li;
+}
+
+let itemCounter = 0;
+
+function renderList(doc, items, now, onShowOnMap) {
+  const list = el(doc, 'ul', 'sb-list');
+  for (const item of items) {
+    itemCounter += 1;
+    list.append(
+      renderItem(doc, item, now, onShowOnMap, `sb-detail-${itemCounter}`),
     );
-    meta.append(chip);
-    const when = relativeTime(item.time, now);
-    meta.append(
-      el(
-        doc,
-        'span',
-        'sb-time',
-        [when, item.source].filter(Boolean).join(' · '),
-      ),
-    );
-    const href = safeUrl(item.url);
-    let title;
-    if (href) {
-      title = el(doc, 'a', 'sb-title', String(item.title ?? ''));
-      title.href = href;
-      title.target = '_blank';
-      title.rel = 'noopener noreferrer';
-    } else {
-      title = el(doc, 'span', 'sb-title', String(item.title ?? ''));
-    }
-    li.append(meta, title);
-    if (item.summary)
-      li.append(el(doc, 'p', 'sb-summary', String(item.summary)));
-    list.append(li);
   }
   return list;
 }
@@ -138,7 +183,7 @@ export function openStartupBriefing({
   const sub = el(doc, 'p', 'sb-sub', 'Latest that matters');
   const body = el(doc, 'div', 'sb-body');
   body.setAttribute('aria-live', 'polite');
-  body.append(el(doc, 'p', 'sb-status', 'Loading the latest updates...'));
+  body.append(el(doc, 'p', 'sb-status', 'Gathering the latest updates...'));
   card.append(header, sub, body);
   backdrop.append(card);
 
@@ -186,6 +231,14 @@ export function openStartupBriefing({
   closeButton.focus();
 
   const timer = setTimeout(() => controller.abort(), BRIEFING_TIMEOUT_MS);
+  const showOnMap = (item) => {
+    close();
+    (doc.defaultView ?? window).dispatchEvent(
+      new CustomEvent(FLY_TO_EVENT, {
+        detail: { lat: item.lat, lon: item.lon, height: FLY_TO_HEIGHT_M },
+      }),
+    );
+  };
   const loaded = (async () => {
     try {
       const res = await fetchImpl(BRIEFING_ENDPOINT, {
@@ -200,7 +253,7 @@ export function openStartupBriefing({
       if (!countries.length) throw new Error('empty response');
       const t = now();
       for (const country of countries)
-        body.append(renderCountry(doc, country, t));
+        body.append(renderCountry(doc, country, t, { onShowOnMap: showOnMap }));
       const failed = (data.sources ?? []).filter((s) => s.status === 'failed');
       if (failed.length)
         body.append(

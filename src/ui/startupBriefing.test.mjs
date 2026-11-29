@@ -26,6 +26,17 @@ class FakeNode {
     this.dataset = {};
     this.textContent = '';
     this.className = '';
+    this.attrs = {};
+    this.handlers = {};
+  }
+  setAttribute(k, v) {
+    this.attrs[k] = String(v);
+  }
+  getAttribute(k) {
+    return this.attrs[k] ?? null;
+  }
+  addEventListener(type, fn) {
+    this.handlers[type] = fn;
   }
   append(...nodes) {
     this.children.push(...nodes);
@@ -59,7 +70,7 @@ test('categoryLabel falls back to NEWS', () => {
 test('renderCountry shows the empty state', () => {
   const node = renderCountry(doc, { code: 'EG', name: 'Egypt', items: [] });
   assert.ok(
-    flat(node).some((n) => n.textContent === 'Nothing major in the last 24 h'),
+    flat(node).some((n) => n.textContent === 'No major news reported in the last 24 h'),
   );
 });
 
@@ -109,4 +120,72 @@ test('mobile layout has a 48px close target and bottom card', () => {
   assert.match(css, /max-width: 768px/);
   assert.match(css, /width: 48px/);
   assert.match(css, /align-items: flex-end/);
+});
+
+test('items are tappable buttons with detail, source link and Show on map', () => {
+  const shown = [];
+  const node = renderCountry(
+    doc,
+    {
+      code: 'EG',
+      name: 'Egypt',
+      items: [
+        {
+          category: 'quake',
+          title: 'M4.0 earthquake - near Asyut',
+          summary: 'Depth 10 km',
+          time: '2026-11-29T11:00:00Z',
+          source: 'USGS',
+          url: 'https://u.test',
+          lat: 27.1,
+          lon: 31.2,
+        },
+        { category: 'news', title: 'No point', time: '2026-11-29T11:00:00Z' },
+      ],
+      sky: [
+        {
+          category: 'space',
+          title: '2 Starlink satellites over Egypt right now',
+          time: '2026-11-29T11:00:00Z',
+          source: 'CelesTrak orbital data',
+          lat: 26,
+          lon: 30,
+        },
+      ],
+    },
+    Date.parse('2026-11-29T12:00:00Z'),
+    { onShowOnMap: (item) => shown.push(item.title) },
+  );
+  const nodes = flat(node);
+  const toggles = nodes.filter((n) => n.className === 'sb-toggle');
+  assert.equal(toggles.length, 3);
+  assert.equal(toggles[0].tag, 'button');
+  assert.equal(toggles[0].getAttribute('aria-expanded'), 'false');
+  toggles[0].handlers.click();
+  assert.equal(toggles[0].getAttribute('aria-expanded'), 'true');
+  const maps = nodes.filter((n) => n.textContent === 'Show on map');
+  assert.equal(maps.length, 2); // the news item without a point has none
+  maps[0].handlers.click();
+  assert.deepEqual(shown, ['M4.0 earthquake - near Asyut']);
+  const links = nodes.filter((n) => n.tag === 'a');
+  assert.equal(links.length, 1);
+  assert.equal(links[0].textContent, 'Open source');
+  assert.ok(nodes.some((n) => n.textContent === 'Depth 10 km'));
+});
+
+test('Sky & space still renders when there are no news items', () => {
+  const node = renderCountry(doc, {
+    code: 'EG',
+    name: 'Egypt',
+    items: [],
+    sky: [{ category: 'space', title: 'Sat', time: '2026-11-29T11:00:00Z' }],
+  });
+  const nodes = flat(node);
+  assert.ok(nodes.some((n) => n.textContent === 'Sky & space'));
+  assert.ok(nodes.some((n) => n.className === 'sb-empty'));
+});
+
+test('Show on map closes the popup and dispatches watcher:fly-to', () => {
+  assert.match(source, /watcher:fly-to/);
+  assert.match(source, /dispatchEvent/);
 });

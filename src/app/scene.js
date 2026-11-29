@@ -6,6 +6,7 @@ import {
 } from '../app/viewer.js';
 import { registerDataCredits } from '../data/dataCredits.js';
 import { configureCreditKeyboardAccess } from '../creditKeyboard.js';
+import { installFlyToListener } from '../camera.js';
 import { MapStackController } from '../mapStackController.js';
 import { DEFAULT_MAP_STACK_ID } from '../maps/stackIds.js';
 import { readRememberedMapStack } from '../maps/mapStackMemory.js';
@@ -63,6 +64,8 @@ export async function createApplicationScene({
     if (!viewer.isDestroyed()) viewer.destroy();
   });
   defer(installTrackpadPinchZoom(viewer));
+  // The startup briefing's "Show on map" asks for a flight with this event.
+  defer(installFlyToListener(viewer));
   // Taps on pins, flights and ships drawn over Google 3D must not hit the tiles.
   defer(installPickThroughPhotoreal(viewer.scene, Cesium));
   registerDataCredits(viewer, credits);

@@ -426,6 +426,14 @@
   margin-bottom: 12px;
 }
 
+.loader-credit {
+  margin: -6px 0 14px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  letter-spacing: 1.2px;
+  color: rgba(226, 240, 244, 0.82);
+}
+
 .loader-status {
   font-family: var(--font-mono);
   font-size: 11px;

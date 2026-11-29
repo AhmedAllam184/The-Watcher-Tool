@@ -1,6 +1,7 @@
 import { createStandaloneApplication } from './standalone/application.js';
 import { runtimeBrowserKeys } from './standalone/runtimeKeys.js';
 import { describeError } from './standalone/errors.js';
+import { scheduleStartupBriefing } from './ui/startupBriefing.js';
 
 const application = createStandaloneApplication({
   googleApiKey:
@@ -11,11 +12,16 @@ const application = createStandaloneApplication({
   allowQaRegistration: import.meta.env.DEV,
 });
 
-application.start().catch((error) => {
-  console.error('The Watcher initialization failed:', error);
-  const loaderStatus = document.querySelector('#loading-screen .loader-status');
-  loaderStatus.textContent = `Error: ${describeError(error)}`;
-  loaderStatus.style.color = '#ff4444';
-});
+application
+  .start()
+  .then(() => scheduleStartupBriefing())
+  .catch((error) => {
+    console.error('The Watcher initialization failed:', error);
+    const loaderStatus = document.querySelector(
+      '#loading-screen .loader-status',
+    );
+    loaderStatus.textContent = `Error: ${describeError(error)}`;
+    loaderStatus.style.color = '#ff4444';
+  });
 
 export { application };

@@ -1,0 +1,565 @@
+import * as satellite from 'satellite.js';
+import { WATCHER_USER_AGENT } from './common/userAgent.js';
+
+/**
+ * "Latest that matters" startup briefing for Egypt and Saudi Arabia, served at
+ * GET /api/briefing. Free, keyless sources only:
+ *
+ *   - GDELT DOC 2.0 headlines (accidents, attacks, alerts, ...), per country.
+ *   - USGS 2.5+ weekly earthquake feed, filtered to each country's box.
+ *   - The app's own /api/conflicts route (ACLED or GDELT events), via loopback.
+ *
+ * Results are cached for 10 minutes. A failing source never fails the route:
+ * the other sources still answer, and the last good value of the failing one
+ * is kept (GDELT answers 429 on shared hosts). `sources` reports each status.
+ *
+ *   -> {generatedAt, countries:[{code,name,items}], sources:[{name,status}]}
+ *
+ * @returns {import('vite').Plugin}
+ */
+
+export const BRIEFING_TTL_MS = 10 * 60_000;
+export const SOURCE_TIMEOUT_MS = 6_000;
+export const MAX_ITEMS_PER_COUNTRY = 8;
+export const MAX_SKY_ITEMS = 6;
+const WINDOW_MS = 24 * 3_600_000;
+const GDELT_GAP_MS = 5_300;
+const GDELT_DOC_URL = 'https://api.gdeltproject.org/api/v2/doc/doc';
+const USGS_URL =
+  'https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson';
+const TERMS =
+  '(accident OR crash OR attack OR explosion OR missile OR drone OR alert OR warning OR fire OR flood OR protest OR killed)';
+
+export const COUNTRIES = Object.freeze([
+  Object.freeze({
+    code: 'EG',
+    name: 'Egypt',
+    query: `Egypt ${TERMS} sourcelang:english`,
+    bbox: Object.freeze([24.7, 22, 36.9, 31.7]),
+  }),
+  Object.freeze({
+    code: 'SA',
+    name: 'Saudi Arabia',
+    query: `("Saudi Arabia" OR Saudi) ${TERMS} sourcelang:english`,
+    bbox: Object.freeze([34.5, 16.3, 55.7, 32.2]),
+  }),
+]);
+
+const CATEGORY_WEIGHT = Object.freeze({
+  conflict: 60,
+  accident: 50,
+  alert: 45,
+  fire: 40,
+  quake: 35,
+  news: 20,
+  unusual: 55,
+  military: 30,
+  space: 25,
+});
+const SEVERE_WORDS =
+  /\b(killed|dead|death|deaths|dies|died|missile|attack|explosion|blast|drone|crash|collapse|flood|wildfire|casualt\w*|injur\w*)\b/i;
+
+/** Pick a category from a headline. */
+export function categorize(title) {
+  const t = String(title || '').toLowerCase();
+  if (
+    /\b(missile|drone|attack|airstrike|strike|shelling|militants?|war)\b/.test(
+      t,
+    )
+  )
+    return 'conflict';
+  if (/\b(crash|accident|collision|collapse|derail\w*|killed in)\b/.test(t))
+    return 'accident';
+  if (/\b(fire|blaze|wildfire)\b/.test(t)) return 'fire';
+  if (/\b(earthquake|quake)\b/.test(t)) return 'quake';
+  if (/\b(alert|warning|flood|storm|sandstorm|heatwave|evacuat\w*)\b/.test(t))
+    return 'alert';
+  return 'news';
+}
+
+const toMs = (time) => {
+  const ms = Date.parse(time);
+  return Number.isFinite(ms) ? ms : 0;
+};
+
+const normTitle = (title) =>
+  String(title || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+
+/** Score an item: severity first, with recency (hours old) as the tie-break. */
+export function scoreItem(item, now) {
+  const ageH = Math.max(0, (now - toMs(item.time)) / 3_600_000);
+  const recency = Math.max(0, 24 - ageH); // 0..24
+  const severity =
+    (CATEGORY_WEIGHT[item.category] ?? 10) +
+    (SEVERE_WORDS.test(item.title) ? 15 : 0) +
+    Math.min(20, Number(item.weight) || 0);
+  return severity + recency;
+}
+
+/** Drop items without a title and duplicates by normalised title. */
+export function dedupeItems(items) {
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    const key = normTitle(item?.title);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Merge item lists: drop items older than 24 h, rank by severity then
+ * recency, dedupe, cap to `max`. The internal `weight` field is not returned.
+ */
+export function mergeItems(
+  lists,
+  { now = Date.now(), max = MAX_ITEMS_PER_COUNTRY } = {},
+) {
+  const fresh = lists
+    .flat()
+    .filter((item) => item && toMs(item.time) >= now - WINDOW_MS);
+  return dedupeItems(
+    fresh
+      .map((item) => ({ item, score: scoreItem(item, now) }))
+      .sort((a, b) => b.score - a.score)
+      .map(({ item }) => item),
+  )
+    .slice(0, max)
+    .map(({ weight: _weight, ...item }) => item);
+}
+
+/** GDELT "20261129T101500Z" to ISO, or null. */
+export function gdeltTime(seendate) {
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/.exec(
+    String(seendate || ''),
+  );
+  return m ? `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z` : null;
+}
+
+export function itemsFromGdeltDoc(json) {
+  const articles = Array.isArray(json?.articles) ? json.articles : [];
+  const items = [];
+  for (const a of articles) {
+    const time = gdeltTime(a?.seendate);
+    const title = String(a?.title ?? '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!time || !title) continue;
+    const url = /^https?:\/\//i.test(a.url ?? '') ? a.url : undefined;
+    items.push({
+      category: categorize(title),
+      title: title.slice(0, 200),
+      time,
+      source: String(a.domain || 'GDELT').slice(0, 60),
+      ...(url ? { url } : {}),
+    });
+  }
+  return items;
+}
+
+export function inBox(lat, lon, [west, south, east, north]) {
+  return lat >= south && lat <= north && lon >= west && lon <= east;
+}
+
+export function itemsFromUsgs(json, bbox) {
+  const features = Array.isArray(json?.features) ? json.features : [];
+  const items = [];
+  for (const f of features) {
+    const [lon, lat] = f?.geometry?.coordinates ?? [];
+    const p = f?.properties ?? {};
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || !p.time) continue;
+    if (!inBox(lat, lon, bbox) || !(p.mag >= 3)) continue;
+    items.push({
+      category: 'quake',
+      title: `M${Number(p.mag).toFixed(1)} earthquake${p.place ? ` - ${p.place}` : ''}`,
+      time: new Date(p.time).toISOString(),
+      source: 'USGS',
+      ...(/^https?:\/\//i.test(p.url ?? '') ? { url: p.url } : {}),
+      lat,
+      lon,
+      weight: (Number(p.mag) - 3) * 8,
+    });
+  }
+  return items;
+}
+
+export function itemsFromConflicts(json) {
+  const events = Array.isArray(json?.events) ? json.events : [];
+  const items = [];
+  for (const e of events) {
+    if (!Number.isFinite(e?.lat) || !Number.isFinite(e?.lon)) continue;
+    const ms = Date.parse(e.date) || Date.parse(json.fetchedAt) || 0;
+    if (!ms) continue;
+    const fat = Number(e.fatalities) || 0;
+    const base = String(e.title || e.type || 'Conflict event').slice(0, 160);
+    items.push({
+      category: 'conflict',
+      title: fat > 0 ? `${base} (${fat} reported killed)` : base,
+      time: new Date(ms).toISOString(),
+      source: json.verified ? 'ACLED' : 'GDELT events (unverified)',
+      lat: e.lat,
+      lon: e.lon,
+      weight: fat + (Number(e.articles) || 0) / 2,
+    });
+  }
+  return items;
+}
+
+const SKY_WEIGHT = Object.freeze({ unusual: 55, military: 30, space: 25 });
+const EMERGENCY_SQUAWK = Object.freeze({
+  7500: 'hijack',
+  7600: 'radio failure',
+  7700: 'emergency',
+});
+
+/**
+ * Military and unusual aircraft from a readsb document ({ac:[...]}), inside a
+ * box. Unusual: emergency squawk, no callsign, or an oddly low/high altitude.
+ * Plain military traffic is summarised in one item plus up to two samples.
+ */
+export function itemsFromAircraft(json, bbox, country, nowMs) {
+  const ac = Array.isArray(json?.ac) ? json.ac : [];
+  const time = new Date(nowMs).toISOString();
+  const inside = ac.filter(
+    (a) =>
+      Number.isFinite(a?.lat) &&
+      Number.isFinite(a?.lon) &&
+      inBox(a.lat, a.lon, bbox),
+  );
+  const items = [];
+  const label = (a) =>
+    [String(a.flight ?? '').trim() || a.hex, a.t, a.r && `(${a.r})`]
+      .filter(Boolean)
+      .join(' ');
+  const plain = [];
+  for (const a of inside) {
+    const squawk = String(a.squawk ?? '');
+    const alt = Number(a.alt_baro);
+    let reason = null;
+    if (EMERGENCY_SQUAWK[squawk])
+      reason = `Squawking ${squawk} (${EMERGENCY_SQUAWK[squawk]})`;
+    else if (!String(a.flight ?? '').trim()) reason = 'Flying with no callsign';
+    else if (Number.isFinite(alt) && alt > 0 && alt < 1000)
+      reason = `Very low altitude (${Math.round(alt)} ft)`;
+    else if (Number.isFinite(alt) && alt > 50000)
+      reason = `Very high altitude (${Math.round(alt)} ft)`;
+    if (reason) {
+      items.push({
+        category: 'unusual',
+        title: `${label(a)} over ${country}`,
+        summary: reason,
+        time,
+        source: 'ADS-B (adsb.lol / adsb.fi)',
+        lat: a.lat,
+        lon: a.lon,
+        weight: EMERGENCY_SQUAWK[squawk] ? 30 : 5,
+      });
+    } else plain.push(a);
+  }
+  if (plain.length) {
+    const lead = plain[0];
+    items.push({
+      category: 'military',
+      title: `${plain.length} military aircraft airborne over ${country}`,
+      summary: plain.slice(0, 3).map(label).join(', '),
+      time,
+      source: 'ADS-B (adsb.lol / adsb.fi)',
+      lat: lead.lat,
+      lon: lead.lon,
+    });
+  }
+  return items;
+}
+
+/** Medium or high GPS-interference cells inside the box, worst first. */
+export function itemsFromGpsJam(json, bbox, country, nowMs) {
+  const cells = Array.isArray(json?.cells) ? json.cells : [];
+  return cells
+    .filter(
+      (c) =>
+        (c.level === 'high' || c.level === 'medium') &&
+        Number.isFinite(c.lat) &&
+        Number.isFinite(c.lon) &&
+        inBox(c.lat + 0.5, c.lon + 0.5, bbox),
+    )
+    .sort((a, b) => b.ratio - a.ratio)
+    .slice(0, 2)
+    .map((c) => ({
+      category: 'alert',
+      title: `Possible GPS interference over ${country}`,
+      summary: `${Math.round(c.ratio * 100)}% of ${c.aircraft} aircraft report degraded GPS in one 1-degree cell`,
+      time: new Date(nowMs).toISOString(),
+      source: 'GPS-quality inference',
+      lat: c.lat + 0.5,
+      lon: c.lon + 0.5,
+      weight: c.level === 'high' ? 15 : 5,
+    }));
+}
+
+/**
+ * Satellites from a TLE text group whose sub-satellite point is inside the
+ * box right now. One summary item (count, up to 3 names).
+ */
+export function itemsFromSatellites(tleText, bbox, country, nowMs, label) {
+  const lines = String(tleText ?? '')
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter(Boolean);
+  const date = new Date(nowMs);
+  const gmst = satellite.gstime(date);
+  const over = [];
+  for (let i = 0; i + 2 < lines.length && i < 3 * 800; i += 3) {
+    try {
+      const rec = satellite.twoline2satrec(lines[i + 1], lines[i + 2]);
+      const pv = satellite.propagate(rec, date);
+      if (!pv?.position) continue;
+      const geo = satellite.eciToGeodetic(pv.position, gmst);
+      const lat = satellite.degreesLat(geo.latitude);
+      const lon = satellite.degreesLong(geo.longitude);
+      if (inBox(lat, lon, bbox)) over.push({ name: lines[i].trim(), lat, lon });
+    } catch {
+      /* one bad element set is skipped */
+    }
+  }
+  if (!over.length) return [];
+  return [
+    {
+      category: 'space',
+      title: `${over.length} ${label} satellite${over.length === 1 ? '' : 's'} passing over ${country} now`,
+      summary: over
+        .slice(0, 3)
+        .map((s) => s.name)
+        .join(', '),
+      time: date.toISOString(),
+      source: 'CelesTrak orbital data',
+      lat: over[0].lat,
+      lon: over[0].lon,
+    },
+  ];
+}
+
+async function getJson(fetchImpl, url, init = {}) {
+  const res = await fetchImpl(url, {
+    ...init,
+    headers: { 'User-Agent': WATCHER_USER_AGENT, ...(init.headers ?? {}) },
+    signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return JSON.parse(await res.text());
+}
+
+export const newState = () => ({
+  gdelt: new Map(),
+  usgs: null,
+  conflicts: new Map(),
+  sky: new Map(),
+  skyItems: new Map(),
+  lastGdeltAt: 0,
+});
+
+/**
+ * Build the briefing. `state` keeps last-good values between calls so a failed
+ * source reuses its previous result. `conflictFetch(country)` is optional.
+ */
+export async function buildBriefing({
+  fetchImpl = fetch,
+  now = Date.now,
+  state = newState(),
+  localGet = null,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+} = {}) {
+  const sources = [];
+
+  // GDELT DOC allows about one request per 5 s: run the countries in order.
+  const gdeltStatus = [];
+  for (const c of COUNTRIES) {
+    const wait = state.lastGdeltAt + GDELT_GAP_MS - now();
+    if (state.lastGdeltAt && wait > 0) await sleep(wait);
+    state.lastGdeltAt = now();
+    const url = `${GDELT_DOC_URL}?${new URLSearchParams({
+      query: c.query,
+      mode: 'artlist',
+      format: 'json',
+      timespan: '24h',
+      maxrecords: '40',
+      sort: 'datedesc',
+    })}`;
+    try {
+      state.gdelt.set(c.code, itemsFromGdeltDoc(await getJson(fetchImpl, url)));
+      gdeltStatus.push('ok');
+    } catch {
+      gdeltStatus.push(state.gdelt.has(c.code) ? 'stale' : 'failed');
+    }
+  }
+  sources.push({
+    name: 'gdelt-news',
+    status: gdeltStatus.every((s) => s === 'ok')
+      ? 'ok'
+      : gdeltStatus.every((s) => s === 'failed')
+        ? 'failed'
+        : gdeltStatus.includes('ok')
+          ? 'partial'
+          : 'stale',
+  });
+
+  try {
+    state.usgs = await getJson(fetchImpl, USGS_URL);
+    sources.push({ name: 'usgs-earthquakes', status: 'ok' });
+  } catch {
+    sources.push({
+      name: 'usgs-earthquakes',
+      status: state.usgs ? 'stale' : 'failed',
+    });
+  }
+
+  if (localGet) {
+    let okCount = 0;
+    for (const c of COUNTRIES) {
+      try {
+        state.conflicts.set(
+          c.code,
+          itemsFromConflicts(
+            await localGet(`/api/conflicts?days=1&bbox=${c.bbox.join(',')}`),
+          ),
+        );
+        okCount += 1;
+      } catch {
+        /* last good kept */
+      }
+    }
+    sources.push({
+      name: 'conflict-events',
+      status:
+        okCount === COUNTRIES.length
+          ? 'ok'
+          : okCount
+            ? 'partial'
+            : state.conflicts.size
+              ? 'stale'
+              : 'failed',
+    });
+  }
+
+  const skyStatus = [];
+  if (localGet) {
+    const t0 = now();
+    const read = async (name, path, text) => {
+      try {
+        const body = await localGet(path, { text });
+        skyStatus.push({ name, status: 'ok' });
+        return body;
+      } catch {
+        skyStatus.push({
+          name,
+          status: state.sky.has(name) ? 'stale' : 'failed',
+        });
+        return state.sky.get(name) ?? null;
+      }
+    };
+    const [mil, gps, tle] = await Promise.all([
+      read('military-aircraft', '/api/military', false),
+      read('gps-jam', '/api/gps-jam?window=6', false),
+      read('military-satellites', '/api/celestrak/military', true),
+    ]);
+    if (mil) state.sky.set('military-aircraft', mil);
+    if (gps) state.sky.set('gps-jam', gps);
+    if (tle) state.sky.set('military-satellites', tle);
+    for (const c of COUNTRIES)
+      state.skyItems.set(c.code, [
+        ...(mil ? itemsFromAircraft(mil, c.bbox, c.name, t0) : []),
+        ...(gps ? itemsFromGpsJam(gps, c.bbox, c.name, t0) : []),
+        ...(tle
+          ? itemsFromSatellites(tle, c.bbox, c.name, t0, 'military')
+          : []),
+      ]);
+    sources.push(...skyStatus);
+  }
+
+  const t = now();
+  return {
+    generatedAt: new Date(t).toISOString(),
+    countries: COUNTRIES.map((c) => ({
+      code: c.code,
+      name: c.name,
+      items: mergeItems(
+        [
+          state.gdelt.get(c.code) ?? [],
+          state.usgs ? itemsFromUsgs(state.usgs, c.bbox) : [],
+          state.conflicts.get(c.code) ?? [],
+        ],
+        { now: t },
+      ),
+      sky: mergeItems([state.skyItems.get(c.code) ?? []], {
+        now: t,
+        max: MAX_SKY_ITEMS,
+      }),
+    })),
+    sources,
+  };
+}
+
+/** Plugin factory. `fetchImpl`/`now` are injectable for tests. */
+export function briefingProxy({ fetchImpl = fetch, now = Date.now } = {}) {
+  const state = newState();
+  let cached = null;
+  let inFlight = null;
+
+  const install = (server) => {
+    server.middlewares.use('/api/briefing', async (req, res) => {
+      const send = (status, obj) => {
+        res.writeHead(status, {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify(obj));
+      };
+      try {
+        if (req.method && req.method !== 'GET' && req.method !== 'HEAD')
+          return send(405, { error: 'method not allowed' });
+        if (cached && now() - cached.at < BRIEFING_TTL_MS)
+          return send(200, cached.body);
+        const port = req.socket?.localPort;
+        const forward = {};
+        if (req.headers.cookie) forward.cookie = req.headers.cookie;
+        if (req.headers.authorization)
+          forward.authorization = req.headers.authorization;
+        const localGet = port
+          ? async (path, { text } = {}) => {
+              const r = await fetchImpl(`http://127.0.0.1:${port}${path}`, {
+                headers: forward,
+                signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS),
+              });
+              if (!r.ok) throw new Error(`HTTP ${r.status}`);
+              const body = await r.text();
+              return text ? body : JSON.parse(body);
+            }
+          : null;
+        inFlight ??= buildBriefing({ fetchImpl, now, state, localGet })
+          .then((body) => {
+            // Never replace a good briefing with an entirely failed one.
+            const allFailed = body.sources.every((s) => s.status === 'failed');
+            if (!(allFailed && cached)) cached = { at: now(), body };
+            return cached.body;
+          })
+          .finally(() => {
+            inFlight = null;
+          });
+        return send(200, await inFlight);
+      } catch (err) {
+        console.error('[briefing] request failed:', err?.name || 'error');
+        if (cached) return send(200, cached.body);
+        return send(502, { error: 'briefing unavailable', transient: true });
+      }
+    });
+  };
+  return {
+    name: 'briefing-proxy',
+    configureServer: install,
+    configurePreviewServer: install,
+  };
+}
